@@ -1,4 +1,4 @@
-using SkiaSharp;
+﻿using SkiaSharp;
 using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Layout;
@@ -58,6 +58,9 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     private ProEditDocumentZoomMode _savedZoomMode = ProEditDocumentZoomMode.Custom;
     private bool _hasSavedZoom;
     private bool _isPanEnabled = true;
+    private DocumentTableResizeInteraction? _tableResize;
+    private DocumentTableHeaderInteraction? _tableHeaders;
+    private DocumentImageResizeInteraction? _imageResize;
     private bool _isPanning;
     private float _panStartX;
     private float _panStartY;
@@ -540,6 +543,7 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     /// <param name="document">The document to load. A new empty document is used when null.</param>
     public void LoadDocument(Document? document)
     {
+        CancelTableResize();
         var pageFlow = _session.LayoutSettings.PageFlow;
         var usePagination = _session.LayoutSettings.UsePagination;
         _session.Changed -= OnSessionChanged;
@@ -831,6 +835,9 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
         canvas.Scale(_zoom);
         canvas.Translate(-_scrollX, -_scrollY);
         _renderer.Render(canvas, _session.Document, _session.Layout, _renderOptions);
+        _tableResize?.Draw(canvas);
+        (_tableHeaders ??= new DocumentTableHeaderInteraction(this)).Draw(canvas);
+        (_imageResize ??= new DocumentImageResizeInteraction(this)).Draw(canvas);
         canvas.Restore();
     }
 
@@ -842,6 +849,7 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     /// <returns>True when the input was handled.</returns>
     public bool HandleTextInput(ReadOnlySpan<char> text, EditorModifiers modifiers)
     {
+        CancelTableResize();
         return _inputRouter.HandleTextInput(text, modifiers);
     }
 
@@ -854,6 +862,7 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     /// <returns>True when the input was handled.</returns>
     public bool HandleKey(EditorKey key, EditorKeyEventKind kind, EditorModifiers modifiers)
     {
+        CancelTableResize();
         return _inputRouter.HandleKey(key, kind, modifiers);
     }
 
@@ -864,8 +873,34 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     /// <returns>True when the input was handled.</returns>
     public bool HandlePointer(in EditorPointerEvent pointerEvent)
     {
-        return _inputRouter.HandlePointer(pointerEvent);
+        _tableResize ??= new DocumentTableResizeInteraction(this);
+        _tableHeaders ??= new DocumentTableHeaderInteraction(this);
+        _imageResize ??= new DocumentImageResizeInteraction(this);
+        return _tableHeaders.Handle(pointerEvent) || _imageResize.Handle(pointerEvent) || _tableResize.Handle(pointerEvent) || _inputRouter.HandlePointer(pointerEvent);
     }
+
+    /// <summary>取得文档坐标处的表格边线方向，用于平台光标反馈。</summary>
+    public DocumentTableResizeAxis GetTableResizeAxis(float x, float y)
+    {
+        if (IsReadOnly) return DocumentTableResizeAxis.None;
+        _tableResize ??= new DocumentTableResizeInteraction(this);
+        return _tableResize.AxisAt(x, y);
+    }
+
+    /// <summary>取消表格尺寸预览，模型保持不变。</summary>
+    public void CancelTableResize()
+    {
+        _tableResize?.Cancel();
+        _tableHeaders?.Cancel();
+        _imageResize?.Cancel();
+    }
+
+    /// <summary>取得图片尺寸手柄的光标方向。</summary>
+    public DocumentImageResizeCursor GetImageResizeCursor(float x, float y) =>
+        (_imageResize ??= new DocumentImageResizeInteraction(this)).CursorAt(x, y);
+
+    /// <summary>判断文档坐标是否位于表格整行、整列或全表选择区域。</summary>
+    public bool IsTableSelectionHandle(float x, float y) => (_tableHeaders ??= new DocumentTableHeaderInteraction(this)).IsHandle(x, y);
 
     /// <summary>
     /// Inserts text at the current selection.
@@ -1035,6 +1070,9 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     /// </summary>
     public void Dispose()
     {
+        _tableResize?.Dispose();
+        _tableHeaders?.Dispose();
+        _imageResize?.Dispose();
         _session.Changed -= OnSessionChanged;
         _fontResolver?.Dispose();
         _fontResolver = null;
@@ -1280,6 +1318,8 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
         _renderOptions.Caret = _session.Caret;
         _renderOptions.Selection = _session.Selection.IsEmpty ? null : _session.Selection;
         _renderOptions.SelectionRanges = _session.SelectionRanges;
+        // 整格选区交由渲染器填充整个单元格。
+        _renderOptions.SelectedTableCells = _session.SelectedTableCells;
         _renderOptions.ShowCaret = !_isReadOnly || _showReadOnlyCaret;
         _renderOptions.SelectedFloatingObjectId = _session.SelectedFloatingObjectId;
         _renderOptions.SelectedFloatingObjectIds = _session.SelectedFloatingObjectIds;

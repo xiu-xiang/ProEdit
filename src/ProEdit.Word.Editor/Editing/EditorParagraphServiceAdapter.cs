@@ -73,6 +73,7 @@ public sealed class EditorParagraphServiceAdapter : IParagraphService
 
         for (var i = startIndex; i <= endIndex; i++)
         {
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             var resolved = _resolver.ResolveParagraphProperties(paragraph);
 

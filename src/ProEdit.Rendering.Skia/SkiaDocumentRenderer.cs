@@ -13,6 +13,7 @@ public sealed partial class SkiaDocumentRenderer : IDocumentRenderer<SKCanvas>
 {
     private static readonly string[] AsciiCharCache = BuildAsciiCharCache();
     private DocumentLayout? _cachedLayout;
+    private readonly HashSet<TableCell> _selectedTableCells = new();
     private DocumentLayout? _cachedLineNumberLayout;
     private int?[]? _cachedLineNumbers;
     private readonly Dictionary<int, SKPicture> _pageCache = new();
@@ -729,7 +730,11 @@ public sealed partial class SkiaDocumentRenderer : IDocumentRenderer<SKCanvas>
         };
 
         var selectionRanges = BuildSelectionRanges(options);
-        var hasSelection = selectionRanges.Length > 0;
+        // 复用集合做源单元格引用查找，避免逐格扫描选区列表。
+        _selectedTableCells.Clear();
+        if (options.SelectedTableCells is { } selectedCells)
+            for (var i = 0; i < selectedCells.Count; i++) _selectedTableCells.Add(selectedCells[i]);
+        var hasSelection = selectionRanges.Length > 0 || options.SelectedTableCells is { Count: > 0 };
         var headerFooterSelection = options.HeaderFooterSelection?.Normalize();
         var headerFooterMode = options.HeaderFooterMode;
         var headerFooterCaret = options.HeaderFooterCaret;
@@ -2058,6 +2063,13 @@ public sealed partial class SkiaDocumentRenderer : IDocumentRenderer<SKCanvas>
                             targetCanvas.DrawRect(cellRect, GetFillPaint(shading));
                         }
 
+                        var wholeCellSelected = drawSelection && cell.SourceCell is not null && _selectedTableCells.Contains(cell.SourceCell);
+                        if (wholeCellSelected)
+                        {
+                            // 整格选区覆盖留白、合并格及空白段落，而非仅覆盖有字的区域。
+                            targetCanvas.DrawRect(cellRect, selectionPaint);
+                        }
+
                         if (cell.Lines.Count > 0 || cell.Tables.Count > 0)
                         {
                             targetCanvas.Save();
@@ -2071,7 +2083,7 @@ public sealed partial class SkiaDocumentRenderer : IDocumentRenderer<SKCanvas>
                                     var lineGridSpacing = ResolveLineGridSpacing(line.ParagraphIndex, pageIndex);
                                     DrawCommentHighlights(line.ParagraphIndex, line.StartOffset, line.Length, line.X, line.Y, line.LineHeight, line.TextDirection, line.TextSpan, line.IsRtl, line.Runs, line.Images, line.Shapes, line.Charts, line.Equations, lineGridSpacing);
                                     DrawLineHighlights(line.X, line.Y, line.LineHeight, line.TextDirection, line.TextSpan, line.IsRtl, line.Runs, line.Images, line.Shapes, line.Charts, line.Equations, lineGridSpacing);
-                                    if (drawSelection && selectionRanges.Count > 0)
+                                    if (drawSelection && !wholeCellSelected && selectionRanges.Count > 0)
                                     {
                                         for (var selectionIndex = 0; selectionIndex < selectionRanges.Count; selectionIndex++)
                                         {

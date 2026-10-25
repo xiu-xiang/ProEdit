@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
 using ProEdit.Documents;
@@ -185,6 +185,8 @@ public sealed class EditorInsertCommandMap
 
     private void InsertBlankPage()
     {
+        // 用前后两个分页符隔开真正的空白页，后续正文不会占用该页。
+        _session.InsertBlock(new PageBreakBlock());
         _session.InsertBlock(new PageBreakBlock());
     }
 
@@ -517,7 +519,11 @@ public sealed class EditorInsertCommandMap
             ? provided
             : new EditorPageNumberInsertRequest(true, false);
         var target = request.InFooter ? _session.Document.Footer : _session.Document.Header;
+        // 重复点击不叠加多个页码段落，保留已有页眉页脚正文。
+        foreach (var block in target.Blocks)
+            if (block is ParagraphBlock existing && existing.Inlines.Any(inline => inline is PageNumberInline)) return;
         var paragraph = new ParagraphBlock();
+        paragraph.Properties.Alignment = ParagraphAlignment.Center;
         paragraph.Inlines.Add(new PageNumberInline());
         if (request.IncludeTotalPages)
         {

@@ -59,6 +59,8 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         var defaultId = _session.Document.Styles.DefaultParagraphStyleId;
         for (var i = startIndex; i <= endIndex; i++)
         {
+            // 整格矩形选区只作用于命中的段落。
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             var styleId = paragraph.StyleId ?? defaultId;
             styleIds.Add(styleId);
@@ -119,6 +121,8 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         var hasCharacterFormatting = false;
         for (var i = startIndex; i <= endIndex; i++)
         {
+            // 整格矩形选区只作用于命中的段落。
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             if (HasParagraphFormatting(paragraph.Properties))
             {
@@ -182,6 +186,8 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         var updated = false;
         for (var i = startIndex; i <= endIndex; i++)
         {
+            // 整格矩形选区只作用于命中的段落。
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             if (string.Equals(paragraph.StyleId, styleId, StringComparison.OrdinalIgnoreCase))
             {
@@ -394,6 +400,8 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         var styleIds = new OptionalEditorValueAccumulator<string>();
         for (var i = startIndex; i <= endIndex; i++)
         {
+            // 整格矩形选区只作用于命中的段落。
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             var paragraphLength = DocumentEditHelpers.GetParagraphLength(paragraph);
             var startOffset = i == startIndex ? selection.Start.Offset : 0;
@@ -1265,6 +1273,8 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
 
             for (var i = startIndex; i <= endIndex; i++)
             {
+                // 整格矩形选区只作用于命中的段落。
+                if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
                 var paragraph = _session.GetParagraphFast(i);
                 if (ClearParagraphFormatting(paragraph))
                 {
@@ -1569,6 +1579,8 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         var changed = false;
         for (var i = startIndex; i <= endIndex; i++)
         {
+            // 整格矩形选区只作用于命中的段落。
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             var paragraphLength = DocumentEditHelpers.GetParagraphLength(paragraph);
             var startOffset = i == startIndex ? range.Start.Offset : 0;

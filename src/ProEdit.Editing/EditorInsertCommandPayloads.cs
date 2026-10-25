@@ -1,4 +1,4 @@
-using ProEdit.Documents;
+﻿using ProEdit.Documents;
 
 namespace ProEdit.Editing;
 
@@ -47,3 +47,6 @@ public readonly record struct EditorCrossReferenceInsertRequest(
     string? BookmarkName,
     bool IncludePageNumber = false,
     bool Hyperlink = true);
+
+/// <summary>为当前选区插入实际批注内容，可指定作者。</summary>
+public readonly record struct EditorCommentInsertRequest(string Text, string? Author = null);

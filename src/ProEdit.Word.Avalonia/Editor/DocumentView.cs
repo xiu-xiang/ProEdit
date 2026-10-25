@@ -8795,6 +8795,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
                 _options.Caret = _editor.Caret;
                 _options.Selection = _editor.Selection.IsEmpty ? null : _editor.Selection;
                 _options.SelectionRanges = _editor.SelectionRanges;
+                // Word 编辑视图与共享控件采用相同的整格高亮。
+                _options.SelectedTableCells = _editor.SelectedTableCells;
                 _options.ShowCaret = !_isReadOnly || _isReadOnlyCaretVisible;
             }
             else
@@ -8802,6 +8804,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
                 _options.Caret = _editor.Caret;
                 _options.Selection = null;
                 _options.SelectionRanges = null;
+                _options.SelectedTableCells = null;
                 _options.ShowCaret = false;
             }
 

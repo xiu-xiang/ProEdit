@@ -1,7 +1,8 @@
-using Avalonia;
+﻿using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Input.TextInput;
 using Avalonia.Media;
 using Avalonia.Rendering.SceneGraph;
 using Avalonia.Skia;
@@ -149,9 +150,15 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
         AvaloniaProperty.Register<ProEditDocumentControlBase, bool>(nameof(IsPanEnabled), true);
 
     private readonly CoreHost _host;
+    private readonly DocumentTextInputMethodClient _inputMethod;
     private DateTimeOffset _lastPrimaryPointerDownTimestamp = DateTimeOffset.MinValue;
     private Point _lastPrimaryPointerDownPosition;
     private int _primaryPointerDownCount;
+    private Cursor? _imageDiagonalDownCursor;
+    private Cursor? _imageDiagonalUpCursor;
+    private Cursor? _tableSelectionCursor;
+    private Cursor? _columnResizeCursor;
+    private Cursor? _rowResizeCursor;
     private bool _isSynchronizingHostProperties;
 
     /// <summary>
@@ -169,6 +176,11 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     protected ProEditDocumentControlBase(CoreHost documentHost)
     {
         _host = documentHost ?? throw new ArgumentNullException(nameof(documentHost));
+        _inputMethod = new DocumentTextInputMethodClient(this, _host);
+        AddHandler(TextInputMethodClientRequestedEvent, (_, args) =>
+        {
+            if (!_host.IsReadOnly) { args.Client = _inputMethod; args.Handled = true; }
+        });
         Focusable = true;
         _host.Changed += OnHostChanged;
         _host.ViewportChanged += OnHostViewportChanged;
@@ -180,6 +192,9 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     /// Gets the shared document host.
     /// </summary>
     public CoreHost DocumentHost => _host;
+
+    /// <summary>是否正在进行尚未提交的输入法组合。</summary>
+    public bool IsInputMethodComposing => _inputMethod.IsComposing;
 
     /// <summary>
     /// Gets or sets the document to display.
@@ -430,6 +445,14 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
             return false;
         }
 
+        // 聚焦时请求的是整个编辑控件，而不是文档中的目标区域；此时保留逻辑滚动位置。
+        if (targetRect.X <= 0.5d && targetRect.Y <= 0.5d
+            && targetRect.Width >= Bounds.Width - 0.5d
+            && targetRect.Height >= Bounds.Height - 0.5d)
+        {
+            return false;
+        }
+
         var offset = Offset;
         var offsetX = offset.X;
         var offsetY = offset.Y;
@@ -485,6 +508,7 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
 
         _host.SetViewport((float)Bounds.Width, (float)Bounds.Height);
         context.Custom(new ProEditDocumentDrawOperation(new Rect(Bounds.Size), _host));
+        _inputMethod.Draw(context);
     }
 
     /// <inheritdoc />
@@ -555,6 +579,8 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     protected override void OnTextInput(TextInputEventArgs e)
     {
         base.OnTextInput(e);
+        // 平台提交文本时清除预编辑，最终内容只通过一次正常编辑命令写入。
+        _inputMethod.Cancel(false);
         if (!string.IsNullOrEmpty(e.Text)
             && _host.HandleTextInput(e.Text.AsSpan(), EditorModifiers.None))
         {
@@ -567,6 +593,12 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (_inputMethod.IsComposing)
+        {
+            if (e.Key == Key.Escape) { _inputMethod.Cancel(true); e.Handled = true; }
+            return; // 组合期间将回车、退格及方向键留给原生输入法。
+        }
+        if (e.Key == Key.Escape) { _host.CancelTableResize(); InvalidateVisual(); return; }
         var key = MapKey(e.Key);
         if (key != EditorKey.Unknown
             && _host.HandleKey(key, EditorKeyEventKind.Down, MapModifiers(e.KeyModifiers)))
@@ -599,7 +631,9 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        Focus();
+        _inputMethod.Cancel(true);
+        // 鼠标聚焦不应触发键盘导航的自动滚动，否则按下与拖动会使用不同的文档坐标。
+        Focus(NavigationMethod.Pointer);
         var point = e.GetCurrentPoint(this);
         var button = ResolvePointerButton(point.Properties);
         if (button is EditorPointerButton.Primary or EditorPointerButton.Middle)
@@ -636,6 +670,20 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
             return;
         }
 
+        var documentPoint = _host.ScreenToDocument((float)point.Position.X, (float)point.Position.Y);
+        var imageCursor = _host.GetImageResizeCursor(documentPoint.X, documentPoint.Y);
+        Cursor = imageCursor != DocumentImageResizeCursor.None ? imageCursor switch
+        {
+            DocumentImageResizeCursor.DiagonalDown => _imageDiagonalDownCursor ??= new Cursor(StandardCursorType.TopLeftCorner),
+            DocumentImageResizeCursor.DiagonalUp => _imageDiagonalUpCursor ??= new Cursor(StandardCursorType.TopRightCorner),
+            DocumentImageResizeCursor.Horizontal => _columnResizeCursor ??= new Cursor(StandardCursorType.SizeWestEast),
+            _ => _rowResizeCursor ??= new Cursor(StandardCursorType.SizeNorthSouth)
+        } : _host.IsTableSelectionHandle(documentPoint.X, documentPoint.Y) ? _tableSelectionCursor ??= new Cursor(StandardCursorType.Hand) : _host.GetTableResizeAxis(documentPoint.X, documentPoint.Y) switch
+        {
+            DocumentTableResizeAxis.Column => _columnResizeCursor ??= new Cursor(StandardCursorType.SizeWestEast),
+            DocumentTableResizeAxis.Row => _rowResizeCursor ??= new Cursor(StandardCursorType.SizeNorthSouth),
+            _ => null
+        };
         if (HandlePointer(EditorPointerKind.Move, point, e.KeyModifiers))
         {
             e.Handled = true;
@@ -647,11 +695,11 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        e.Pointer.Capture(null);
         var point = e.GetCurrentPoint(this);
         if (_host.IsPanning)
         {
             _host.EndPan();
+            e.Pointer.Capture(null);
             e.Handled = true;
             SynchronizeViewportProperties();
             InvalidateVisual();
@@ -663,6 +711,41 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
             e.Handled = true;
             InvalidateVisual();
         }
+        e.Pointer.Capture(null);
+    }
+
+    /// <inheritdoc />
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _host.CancelTableResize();
+        _inputMethod.Cancel(true);
+        Cursor = null;
+        _imageDiagonalDownCursor?.Dispose();
+        _imageDiagonalUpCursor?.Dispose();
+        _imageDiagonalDownCursor = null;
+        _imageDiagonalUpCursor = null;
+        _tableSelectionCursor?.Dispose();
+        _tableSelectionCursor = null;
+        _columnResizeCursor?.Dispose();
+        _rowResizeCursor?.Dispose();
+        _columnResizeCursor = null;
+        _rowResizeCursor = null;
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    /// <inheritdoc />
+    protected override void OnLostFocus(FocusChangedEventArgs e)
+    {
+        base.OnLostFocus(e);
+        _inputMethod.Cancel(true);
+    }
+
+    /// <inheritdoc />
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+    {
+        base.OnPointerCaptureLost(e);
+        _host.CancelTableResize();
+        InvalidateVisual();
     }
 
     private bool HandlePointer(EditorPointerKind kind, PointerPoint point, KeyModifiers modifiers)
@@ -704,8 +787,11 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
     private void ApplyPropertiesToHost()
     {
         _host.IsReadOnly = IsReadOnly;
+        InputMethod.SetIsInputMethodEnabled(this, !IsReadOnly);
+        if (IsReadOnly) _inputMethod.Cancel(true);
         _host.ShowReadOnlyCaret = ShowReadOnlyCaret;
         _host.AcceptsReturn = AcceptsReturn;
+        TextInputOptions.SetMultiline(this, AcceptsReturn);
         _host.AcceptsTab = AcceptsTab;
         _host.UseHarfBuzz = UseHarfBuzz;
         _host.UsePictureCache = UsePictureCache;
@@ -744,12 +830,14 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
 
     private void OnHostChanged(object? sender, EventArgs e)
     {
+        _inputMethod.NotifyDocumentChanged();
         InvalidateMeasure();
         InvalidateVisual();
     }
 
     private void OnHostViewportChanged(object? sender, EventArgs e)
     {
+        _inputMethod.NotifyViewportChanged();
         SynchronizeViewportProperties();
         RaiseScrollInvalidated(EventArgs.Empty);
         InvalidateMeasure();

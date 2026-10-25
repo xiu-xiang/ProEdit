@@ -93,18 +93,11 @@ internal static class Uax14LineBreaker
                 {
                     boundary = i + 1;
                     var breakKind = breakKinds[boundary];
-                    if (breakKind == BreakKind.Mandatory)
-                    {
-                        mandatoryBoundary = boundary;
-                        break;
-                    }
-
-                    if (breakKind == BreakKind.Allowed)
-                    {
-                        lastAllowedBoundary = boundary;
-                    }
-
-                    var length = starts[boundary] - lineStartIndex;
+                    // 硬换行符不占文字宽度；普通段末断点仍需要检查最后一个字是否超宽。
+                    var measurementBoundary = boundary;
+                    while (measurementBoundary > lineStartBoundary && IsHardBreak(classes[measurementBoundary - 1]))
+                        measurementBoundary--;
+                    var length = starts[measurementBoundary] - lineStartIndex;
                     var width = isFirstLine
                         ? measureFirstLineWidth(lineStartIndex, length)
                         : measureOtherLineWidth(lineStartIndex, length);
@@ -113,6 +106,17 @@ internal static class Uax14LineBreaker
                     {
                         widthExceeded = true;
                         break;
+                    }
+
+                    // 只记录已经容纳得下的断点，避免中文行把第一个超宽字符也包含进去。
+                    if (breakKind == BreakKind.Mandatory)
+                    {
+                        mandatoryBoundary = boundary;
+                        break;
+                    }
+                    if (breakKind == BreakKind.Allowed)
+                    {
+                        lastAllowedBoundary = boundary;
                     }
                 }
 

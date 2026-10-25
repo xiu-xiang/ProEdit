@@ -15,4 +15,8 @@ public sealed record TableCellLayout(
     DocThickness Padding,
     bool IsMergeContinuation = false,
     int MergeOriginRowIndex = -1,
-    int MergeOriginColumnIndex = -1);
+    int MergeOriginColumnIndex = -1)
+{
+    /// <summary>对应的文档单元格；分页合并延续区域指向合并起始格。</summary>
+    public TableCell? SourceCell { get; init; }
+}

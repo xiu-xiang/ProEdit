@@ -35,6 +35,8 @@ internal sealed class EditorTextTransformApplier
         var changed = false;
         for (var i = startIndex; i <= endIndex; i++)
         {
+            // 整格矩形选区只作用于命中的段落。
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             var paragraphLength = DocumentEditHelpers.GetParagraphLength(paragraph);
             var startOffset = i == startIndex ? selection.Start.Offset : 0;

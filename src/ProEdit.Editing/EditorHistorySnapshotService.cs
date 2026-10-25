@@ -1,4 +1,4 @@
-using ProEdit.Documents;
+﻿using ProEdit.Documents;
 
 namespace ProEdit.Editing;
 
@@ -23,14 +23,18 @@ public sealed class EditorHistorySnapshotService : IEditorHistorySnapshotService
     public EditorSessionSnapshot CaptureSnapshot()
     {
         var document = DocumentClone.Clone(_session.Document);
-        return new EditorSessionSnapshot(document, _session.Selection, _session.Caret);
+        return new EditorSessionSnapshot(document, _session.Selection, _session.Caret)
+        { HasTableCellSelection = _session.SelectedTableCells.Count > 0, TableBookmark = TableSelectionBookmark.Capture(_session) };
     }
 
     public void RestoreSnapshot(EditorSessionSnapshot snapshot)
     {
         DocumentClone.Copy(snapshot.Document, _session.Document);
         _session.RefreshLayout();
-        _session.SetSelection(snapshot.Selection);
+        // 文档克隆后重新定位单元格，避免撤销丢失列选区而误改相邻列。
+        if (snapshot.TableBookmark is { } bookmark && bookmark.Restore(_session)) return;
+        if (snapshot.HasTableCellSelection) _session.RestoreTableSelection(snapshot.Selection);
+        else _session.SetSelection(snapshot.Selection);
     }
 
     public void RecordSnapshot(EditorSessionSnapshot before)

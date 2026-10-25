@@ -6047,6 +6047,11 @@ public sealed class DocxImporter
 
         var thickness = BorderSizeToDip(border.Size?.Value);
         var style = MapBorderStyle(border.Val?.Value);
+        // 兼容部分文档写出的实线零宽或缺省线宽；仅 none/nil 表示隐藏，显式边框至少使用细线。
+        if (style != DocBorderStyle.None && thickness <= 0f)
+        {
+            thickness = 0.5f;
+        }
         var line = new BorderLine
         {
             Style = style,

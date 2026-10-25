@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\ProEdit.Controls.Skia.Avalonia\ProEdit.Controls.Skia.Avalonia.csproj" />
+    <ProjectReference Include="..\..\src\ProEdit.OpenXml\ProEdit.OpenXml.csproj" />
     <ProjectReference Include="..\ProEdit.Controls.Skia.Sample.Shared\ProEdit.Controls.Skia.Sample.Shared.csproj" />
   </ItemGroup>
 

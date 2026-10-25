@@ -33,6 +33,7 @@ internal sealed class EditorParagraphApplier
         var changed = false;
         for (var i = startIndex; i <= endIndex; i++)
         {
+            if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
             var paragraph = _session.GetParagraphFast(i);
             apply(paragraph);
             changed = true;

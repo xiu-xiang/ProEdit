@@ -83,8 +83,9 @@ public sealed partial class SkiaDocumentRenderer
         }
 
         var tableBorders = table.Properties.Borders;
-        var topFallback = table.ContinuesFromPrevious ? null : tableBorders.Top;
-        var bottomFallback = table.ContinuesOnNext ? null : tableBorders.Bottom;
+        // 分页后的每段表格都保留首尾外框，避免续页顶部及前页底部出现开口。
+        var topFallback = tableBorders.Top;
+        var bottomFallback = tableBorders.Bottom;
 
         for (var col = 0; col <= colCount; col++)
         {
@@ -159,7 +160,6 @@ public sealed partial class SkiaDocumentRenderer
 
     private static void DrawSeparatedCellBorders(SKCanvas canvas, TableLayout table, Func<BorderLine, float, SKPaint> paintProvider)
     {
-        var rowCount = table.Rows;
         foreach (var cell in table.Cells)
         {
             if (cell.IsMergeContinuation)
@@ -169,17 +169,13 @@ public sealed partial class SkiaDocumentRenderer
 
             var bounds = cell.Bounds;
             var borders = cell.Properties.Borders;
-            var rowSpan = Math.Max(1, cell.RowSpan);
-            var isTopRow = cell.RowIndex <= 0;
-            var isBottomRow = rowCount > 0 && cell.RowIndex + rowSpan - 1 >= rowCount - 1;
-            var suppressTop = table.ContinuesFromPrevious && isTopRow;
-            var suppressBottom = table.ContinuesOnNext && isBottomRow;
-            if (!suppressTop && borders.Top is { IsVisible: true } top)
+            // 独立单元格边框同样不应因表格跨页而被隐藏。
+            if (borders.Top is { IsVisible: true } top)
             {
                 DrawBorderSegment(canvas, top, bounds.X, bounds.Y, bounds.Right, bounds.Y, paintProvider);
             }
 
-            if (!suppressBottom && borders.Bottom is { IsVisible: true } bottom)
+            if (borders.Bottom is { IsVisible: true } bottom)
             {
                 DrawBorderSegment(canvas, bottom, bounds.X, bounds.Bottom, bounds.Right, bounds.Bottom, paintProvider);
             }

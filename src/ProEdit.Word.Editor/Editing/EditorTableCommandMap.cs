@@ -1,4 +1,4 @@
-using System.Buffers;
+﻿using System.Buffers;
 using System.Linq;
 using ProEdit.Documents;
 using ProEdit.Editing;
@@ -93,9 +93,10 @@ public sealed class EditorTableCommandMap
             return false;
         }
         var selections = _session.TableSelections;
-        if (selections.Count > 0)
+        if (_session.SelectedTableCells.Count > 0 && selections.Count > 0)
         {
-            range = ResolvePrimarySelection(selections).Normalize();
+            var selected = ResolvePrimarySelection(selections).Normalize();
+            range = new TableSelectionGeometry(selected.Table).Expand(selected);
             return true;
         }
 
@@ -114,11 +115,13 @@ public sealed class EditorTableCommandMap
             return false;
         }
 
-        var rowStart = Math.Min(startLocation.RowIndex, endLocation.RowIndex);
-        var rowEnd = Math.Max(startLocation.RowIndex, endLocation.RowIndex);
-        var columnStart = Math.Min(startLocation.ColumnIndex, endLocation.ColumnIndex);
-        var columnEnd = Math.Max(startLocation.ColumnIndex, endLocation.ColumnIndex);
-        range = new TableSelectionRange(startLocation.Table, rowStart, rowEnd, columnStart, columnEnd);
+        // 段落位置中的列号是 Cells 下标，不能直接作为含横向合并的网格列号。
+        var geometry = new TableSelectionGeometry(startLocation.Table);
+        var startArea = geometry.GetCellRange(startLocation.Cell!);
+        var endArea = geometry.GetCellRange(endLocation.Cell!);
+        range = geometry.Expand(new TableSelectionRange(startLocation.Table,
+            Math.Min(startArea.RowStart, endArea.RowStart), Math.Max(startArea.RowEnd, endArea.RowEnd),
+            Math.Min(startArea.ColumnStart, endArea.ColumnStart), Math.Max(startArea.ColumnEnd, endArea.ColumnEnd)));
         return true;
     }
 
@@ -164,7 +167,7 @@ public sealed class EditorTableCommandMap
         insertIndex = Math.Clamp(insertIndex, 0, table.Rows.Count);
         var templateIndex = insertAbove ? rowStart : Math.Clamp(rowEnd, 0, table.Rows.Count - 1);
         var templateRow = table.Rows[templateIndex];
-        var count = rowEnd - rowStart + 1;
+        var count = _session.SelectedTableCells.Count > 0 ? rowEnd - rowStart + 1 : 1;
         for (var i = 0; i < count; i++)
         {
             var newRow = BuildRowFromTemplate(table, templateRow, insertIndex + i);
@@ -203,96 +206,75 @@ public sealed class EditorTableCommandMap
         }
 
         var insertIndex = insertLeft ? columnStart : columnEnd + 1;
-        var count = columnEnd - columnStart + 1;
+        var count = _session.SelectedTableCells.Count > 0 ? columnEnd - columnStart + 1 : 1;
         for (var i = 0; i < count; i++)
         {
             InsertColumnAt(table, insertIndex + i);
         }
 
+        SynchronizeColumnMetrics(table);
         _session.RefreshLayout();
     }
 
     private void DeleteRow()
     {
-        if (!TryGetSelectionRange(out var range))
-        {
-            return;
-        }
-
+        if (!TryGetSelectionRange(out var range)) return;
         var table = range.Table;
-        if (table.Rows.Count == 0)
-        {
-            return;
-        }
-
-        var rowStart = Math.Clamp(range.RowStart, 0, table.Rows.Count - 1);
-        var rowEnd = Math.Clamp(range.RowEnd, 0, table.Rows.Count - 1);
-        if (rowEnd < rowStart)
-        {
-            (rowStart, rowEnd) = (rowEnd, rowStart);
-        }
-
-        for (var rowIndex = rowEnd; rowIndex >= rowStart; rowIndex--)
-        {
-            table.Rows.RemoveAt(rowIndex);
-        }
-
-        if (table.Rows.Count == 0)
-        {
-            table.Rows.Add(BuildEmptyRow(GetColumnCount(table)));
-        }
-
+        if (range.RowStart == 0 && range.RowEnd >= table.Rows.Count - 1) { RemoveTable(table); return; }
+        for (var row = Math.Min(range.RowEnd, table.Rows.Count - 1); row >= range.RowStart; row--) table.Rows.RemoveAt(row);
         NormalizeVerticalMerges(table);
-        _session.RefreshLayout();
+        RestoreCaretAfterStructureChange(table, range.RowStart);
     }
 
     private void DeleteColumn()
     {
-        if (!TryGetSelectionRange(out var range))
-        {
-            return;
-        }
-
+        if (!TryGetSelectionRange(out var range)) return;
         var table = range.Table;
-        var columnCount = GetColumnCount(table);
-        if (columnCount <= 0)
-        {
-            return;
-        }
-
-        var columnStart = Math.Clamp(range.ColumnStart, 0, columnCount - 1);
-        var columnEnd = Math.Clamp(range.ColumnEnd, 0, columnCount - 1);
-        if (columnEnd < columnStart)
-        {
-            (columnStart, columnEnd) = (columnEnd, columnStart);
-        }
-
-        for (var columnIndex = columnEnd; columnIndex >= columnStart; columnIndex--)
-        {
-            RemoveColumnAt(table, columnIndex);
-        }
-
-        _session.RefreshLayout();
+        if (range.ColumnStart == 0 && range.ColumnEnd >= GetColumnCount(table) - 1) { RemoveTable(table); return; }
+        for (var column = range.ColumnEnd; column >= range.ColumnStart; column--) RemoveColumnAt(table, column);
+        SynchronizeColumnMetrics(table);
+        RestoreCaretAfterStructureChange(table, range.RowStart);
     }
 
     private void DeleteTable()
     {
-        if (!TryGetTableContext(out var context))
-        {
-            return;
-        }
+        if (_session.SelectedTableCells.Count > 0 && _session.TableSelections.Count > 0)
+            RemoveTable(ResolvePrimarySelection(_session.TableSelections).Table);
+        else if (TryGetTableContext(out var context)) RemoveTable(context.Table);
+    }
 
-        var document = _session.Document;
-        if (context.BlockIndex < 0 || context.BlockIndex >= document.Blocks.Count)
-        {
-            return;
-        }
-
-        document.Blocks.RemoveAt(context.BlockIndex);
-        document.Blocks.Insert(context.BlockIndex, new ParagraphBlock());
-        var paragraphIndex = FindParagraphIndexForBlock(document, context.BlockIndex);
-        _session.SetSelection(new TextRange(new TextPosition(paragraphIndex, 0), new TextPosition(paragraphIndex, 0)));
+    private void RemoveTable(TableBlock table)
+    {
+        // 按实际父容器删除；嵌套表格不会误删外层表格。
+        var replacement = new ParagraphBlock();
+        if (!ReplaceTable(_session.Document.Blocks, table, replacement)) return;
         _session.RefreshLayout();
+        for (var index = 0; index < _session.Document.ParagraphCount; index++)
+            if (ReferenceEquals(_session.Document.GetParagraph(index), replacement))
+            { var point = new TextPosition(index, 0); _session.SetSelection(new TextRange(point, point)); return; }
+    }
+
+    private static bool ReplaceTable(List<Block> blocks, TableBlock table, ParagraphBlock replacement)
+    {
+        for (var index = 0; index < blocks.Count; index++)
+        {
+            if (ReferenceEquals(blocks[index], table)) { blocks[index] = replacement; return true; }
+            if (blocks[index] is not TableBlock parent) continue;
+            foreach (var row in parent.Rows)
+            foreach (var cell in row.Cells) if (ReplaceTable(cell.Blocks, table, replacement)) return true;
+        }
+        return false;
+    }
+
+    private void RestoreCaretAfterStructureChange(TableBlock table, int preferredRow)
+    {
+        // 清除已删除单元格的引用，并将插入点放回剩余表格中有效的段落。
+        var row = Math.Clamp(preferredRow, 0, table.Rows.Count - 1);
+        var target = table.Rows[row].Cells[0];
+        _session.RefreshLayout();
+        for (var index = 0; index < _session.Document.ParagraphCount; index++)
+            if (ReferenceEquals(_session.Document.GetParagraphLocation(index).Cell, target))
+            { var point = new TextPosition(index, 0); _session.SetSelection(new TextRange(point, point)); return; }
     }
 
     private void ApplyTableStyle(object? payload)
@@ -647,7 +629,36 @@ public sealed class EditorTableCommandMap
             }
         }
 
+        SynchronizeColumnMetrics(table);
+
         _session.RefreshLayout();
+    }
+
+    private static void SynchronizeColumnMetrics(TableBlock table)
+    {
+        var properties = table.Properties;
+        if (properties.ColumnWidths.Count == 0) return;
+        // DOCX 的 tcW 也是排版约束，拖动网格后同步每格（含合并格）的首选宽度。
+        // 否则导入表格中的旧宽度会把缩小的列重新撑开，保存重开后也无法保留拖动结果。
+        foreach (var row in table.Rows)
+        {
+            var column = Math.Max(0, row.Properties.GridBefore ?? 0);
+            foreach (var cell in row.Cells)
+            {
+                var span = Math.Max(1, cell.ColumnSpan);
+                var cellWidth = 0f;
+                for (var offset = 0; offset < span && column + offset < properties.ColumnWidths.Count; offset++)
+                    cellWidth += properties.ColumnWidths[column + offset];
+                cell.Properties.PreferredWidth = cellWidth;
+                cell.Properties.PreferredWidthUnit = TableWidthUnit.Dxa;
+                column += span;
+            }
+        }
+        var tableWidth = 0f;
+        foreach (var width in properties.ColumnWidths) tableWidth += width;
+        properties.Width = tableWidth;
+        properties.WidthUnit = TableWidthUnit.Dxa;
+
     }
 
     private void SetRowHeight(object? payload)
@@ -965,13 +976,14 @@ public sealed class EditorTableCommandMap
 
             var cellRegionStart = gridBefore;
             var cellRegionEnd = gridBefore + totalSpan;
-            if (insertIndex <= cellRegionStart)
+            // 在首尾单元格边界插入真实单元格；只有落在省略网格内才扩展 GridBefore/After。
+            if (insertIndex < cellRegionStart)
             {
                 row.Properties.GridBefore = gridBefore + 1;
                 continue;
             }
 
-            if (insertIndex >= cellRegionEnd)
+            if (insertIndex > cellRegionEnd)
             {
                 row.Properties.GridAfter = gridAfter + 1;
                 continue;

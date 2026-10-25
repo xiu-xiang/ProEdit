@@ -40,6 +40,8 @@ public sealed class RenderOptions
     public DocColor SvgRasterBackgroundColor { get; set; } = DocColor.Transparent;
     public ISvgRasterizer? SvgRasterizer { get; set; }
 
+    /// <summary>整格高亮的源单元格；与局部文字选区分开绘制。</summary>
+    public IReadOnlyList<TableCell>? SelectedTableCells { get; set; }
     public TextRange? Selection { get; set; }
     public IReadOnlyList<TextRange>? SelectionRanges { get; set; }
     public TextPosition Caret { get; set; }

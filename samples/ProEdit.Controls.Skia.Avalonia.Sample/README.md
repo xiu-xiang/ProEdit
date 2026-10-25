@@ -1,4 +1,4 @@
-# ProEdit.Controls.Skia.Avalonia.Sample
+﻿# ProEdit.Controls.Skia.Avalonia.Sample
 
 Avalonia desktop sample for `ProEdit.Controls.Skia.Avalonia`.
 
@@ -6,4 +6,93 @@ Avalonia desktop sample for `ProEdit.Controls.Skia.Avalonia`.
 dotnet run --project samples/ProEdit.Controls.Skia.Avalonia.Sample/ProEdit.Controls.Skia.Avalonia.Sample.csproj
 ```
 
-The sample displays `ProEditDocumentViewer` and `ProEditDocumentEditor` side by side and binds toolbar commands to the shared control API: zoom modes, view modes, pagination, page flow, pan, gridlines, invisibles, and read-only editing.
+示例只显示 `ProEditDocumentEditor` 编辑文档，默认按页宽显示，关闭布局辅助线。通过“文件 → 导入 DOCX…”选择本地 Word 文档。
+
+## 功能菜单与工具栏
+
+- 文件：打开、保存到当前文件、另存为及导出 DOCX；首次保存选择位置。另存为成功后切换保存目标，取消或失败保留原目标；导出不切换目标，重置示例清除目标。
+- 剪贴板：复制、剪切及粘贴纯文本。
+- 字体：输入字体名及以磅表示的字号后点击“应用”；支持加粗、斜体、下划线、删除线、上下标、增减字号、清除格式、字体颜色和突出显示。
+- 段落：项目符号、编号、多级列表、缩进、四种对齐方式、行距、排序、底纹、边框及格式标记。
+- 样式：显示当前文档的段落样式，点击应用到选区；内置示例提供正文及三级标题样式，导入文档沿用自身的样式。
+- 编辑：撤销、重做、全选、格式刷、插入符号、查找下一处和全部替换。
+- 表格选区：同一单元格内拖动选择文字；跨单元格拖动按矩形选择完整行、列或区域，覆盖单元格留白；从文字末端起选也包含起始单元格。
+- 视图：保留缩放、分页、阅读模式、网页布局、网格线、平移和只读控制。
+
+工具栏作用于编辑区当前选区或插入点，导出使用当前编辑文档的最新快照。DOCX 兼容程度取决于共享导入、导出及排版引擎，不代表完整 Microsoft Word 功能兼容。
+
+## 实现与验证
+
+`SampleEditorViewModel` 组织编辑命令；`ISamplePlatformService` 隔离文件选择和系统剪贴板；`SampleEditorBehavior` 连接现有控件宿主。窗口后台代码仅初始化 XAML。
+
+```bash
+dotnet test tests/ProEdit.Controls.Skia.Avalonia.Sample.Tests/ProEdit.Controls.Skia.Avalonia.Sample.Tests.csproj
+```
+
+测试包含 Avalonia Headless 窗口加载、格式及撤销、只读剪贴板、导入取消和失败、DOCX 导出后重新导入。系统文件对话框、真实剪贴板及各桌面平台显示效果仍需在目标平台实际验证。
+
+## 常见键鼠操作
+
+Windows/Linux 使用 Ctrl，macOS 使用 Command（⌘）作为下列主修饰键：
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 打开 DOCX | Ctrl/⌘+O |
+| 保存 / 另存为 | Ctrl/⌘+S / Ctrl/⌘+Shift+S |
+| 复制 / 剪切 / 粘贴纯文本 | Ctrl/⌘+C / X / V |
+| 全选 | Ctrl/⌘+A |
+| 撤销 / 重做 | Ctrl/⌘+Z / Ctrl/⌘+Shift+Z；也支持 Ctrl+Y |
+| 加粗 / 斜体 / 下划线 | Ctrl/⌘+B / I / U |
+| 逐字符、逐行移动 / 扩选 | 方向键 / Shift+方向键 |
+| 行首尾 / 扩选 | Home、End / Shift+Home、End；macOS 支持 ⌘+←、→ |
+| 文档首尾 / 扩选 | Ctrl+Home、End / Ctrl+Shift+Home、End；macOS 支持 ⌘+↑、↓及 Shift 扩选 |
+| 按词移动 / 扩选 | Ctrl+←、→ / Ctrl+Shift+←、→；macOS 使用 Option（Alt） |
+| 向前后删除一个词 | Ctrl+Backspace、Delete；macOS 使用 Option（Alt） |
+| 翻页 / 扩选 | PageUp、PageDown / Shift+PageUp、PageDown |
+
+单击定位，Shift+单击扩选，双击选词，三击选段；按住左键拖动选择，跨单元格拖动选择矩形区域。右键保留选区并提供剪切、复制、粘贴、全选、撤销及重做。多行纯文本粘贴按 CR/LF/CRLF 建立段落，整次粘贴可一次撤销。文件快捷键可在工具栏文本框中使用，其复制粘贴仍使用文本框自身行为。
+
+本轮验证平台为 Windows；macOS Command/Option 的语义通过输入路由测试覆盖，未在 macOS/Linux 桌面实机验证。系统文件选择器、剪贴板跨应用互操作仍需目标平台验收；当前示例剪贴板仅支持纯文本。
+
+## 插入与表格编辑
+
+展开工具栏中的“插入：图片、表格、批注与页眉页脚”，或使用“插入”菜单：
+
+- 图片：选择 PNG/JPEG，按比例设置初始尺寸；取消或无效图片不修改文档。
+- 表格：输入 1–12 的行数、列数后插入；之后可继续增添行列。
+- 批注：先选择正文，再填写批注内容并插入；下方“文档批注”面板显示内容，撤销时同步更新。
+- 页眉／页脚：填写文字并点击“设置”，替换当前默认页眉／页脚内容。设置页脚后可再插入页码。
+- 页码：在默认页脚插入“页码 / 总页数”动态字段，保留已有页脚正文；重复点击不会叠加页码。
+- 分页符：在插入点分页，也可使用 Ctrl+Enter（macOS 为 Command+Enter）。空白页使用前后两个分页符保留空白页。
+- 表格内插入行列：将光标放到目标单元格，右键选择上方／下方插入行、左侧／右侧插入列；也可从“表格”菜单操作。
+- 表格边线：悬停时显示尺寸光标，按住左键拖动显示蓝色预览线，释放后提交；内部竖线调整相邻两列，外侧右边线调整表宽，横线调整行高。一次拖动可一次撤销。Esc、丢失鼠标捕获会取消预览；只读时禁用。
+
+合并单元格内部没有实际边线的位置不会响应拖动；分页截断处不是完整行底边，不作为行高拖动位置。页眉页脚目前通过插入面板设置默认内容，不提供页内双击编辑；批注提供创建和列表显示。Windows 下使用 Headless 输入与 DOCX 保存重开测试验证，macOS/Linux 尚未实机验收。
+
+## 合并单元格与整行／整列操作
+
+- 光标位于合并单元格时，“下方插入行”落在整个纵向合并区域之后，“右侧插入列”落在整个横向合并区域之后；上方／左侧同理。光标操作每次插入一行或一列，不拆开合并格。
+- 表格顶部的小下箭头选择整列，左侧的小右箭头选择整行；相交合并格会完整包含，选区扩展到其实际边界。沿行列头拖动可连续选择多行或多列。
+- 点击左上角小方块选择整个表格。右键保留已选范围，可选择“删除整行”“删除整列”“删除表格”。删除是移除结构，不只是清空文字；删除所有行／列时移除表格。
+- 删除后光标回到有效段落；可以撤销和重做。嵌套表格按实际容器定位，删除内层表格不会误删外层；撤销后恢复完整的表格选区。
+- 行列头允许只读选择；只读状态不能执行插入或删除。键盘 Delete/Backspace 仍沿用清空选中内容的编辑语义，结构删除使用右键或表格菜单。
+
+## 功能区显示与隐藏
+
+默认收起字体、插入、查找、样式及视图工具栏，扩大中央文档区域。点击右上角“展开功能区 ▾”显示，再点击“收起功能区 ▴”隐藏。紧凑菜单栏始终保留，原有快捷键和编辑区右键菜单继续可用。切换不会重建文档或清除选区；插入详细内容前先展开功能区。
+
+## 文件名称与中文输入法
+
+“编辑文档”标题显示当前加载文件的名称，另存为成功后同步更新；取消、失败或仅导出不会覆盖当前名称，重置后显示“未命名文档”。长名称截断显示，悬停可查看完整名称。
+
+编辑控件已接入 Avalonia 原生输入法客户端，提供当前段落、选区及候选框光标位置。拼音等预编辑内容以带下划线的临时文字显示，不写入文档或撤销栈；确认中文后通过正常文本命令一次提交，可替换选区并一次撤销。预编辑期间回车、退格和方向键不触发文档命令；Esc、失焦、只读切换或加载新文档会取消旧组合。候选位置随缩放、滚动更新，表格内同样适用。
+
+Windows Headless 测试覆盖协议请求、组合提交、表格编辑和几何定位；尚未实机验收微软拼音、搜狗等系统候选窗口，macOS/Linux 输入法也尚未实机验证。预编辑为临时叠加显示，确认后再进行正文排版。
+
+接口参考：[Avalonia 12.1.1 TextInputMethodClient](https://github.com/AvaloniaUI/Avalonia/blob/12.1.1/src/Avalonia.Base/Input/TextInput/TextInputMethodClient.cs)。
+
+## 图片缩放
+
+单击插入的图片即可选中，出现蓝色边框和八个白色缩放手柄。拖动四角默认保持长宽比；按住 Shift 拖角可自由改变比例；拖左右边中点调整宽度，拖上下边中点调整高度。拖动显示预览框，释放后正文重新排版；一次缩放可一次撤销／重做，DOCX 保存并重新打开后尺寸保留。Esc 或丢失鼠标捕获取消尚未提交的预览，只读时不允许调整。
+
+当前缩放入口支持未旋转的内嵌图片，包括表格单元格中的图片；旋转及浮动图片不在本轮拖动交互范围内。Windows 下已验证鼠标缩放与滚动坐标，macOS/Linux 尚未实机验证。

@@ -1,4 +1,4 @@
-using Avalonia;
+﻿using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using ReactiveUI;
@@ -18,7 +18,12 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = new MainWindow();
+            // 在应用入口组合平台服务与示例状态。
+            var window = new MainWindow();
+            var platform = new SamplePlatformService(() => window, new AvaloniaSampleDocumentStorage(() => window));
+            window.DataContext = new SampleEditorViewModel(platform);
+            desktop.Exit += (_, _) => platform.ResetSaveTarget();
+            desktop.MainWindow = window;
         }
 
         base.OnFrameworkInitializationCompleted();

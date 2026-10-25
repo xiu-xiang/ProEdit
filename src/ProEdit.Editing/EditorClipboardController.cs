@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Text;
 using ProEdit.Documents;
 
@@ -328,53 +328,7 @@ public sealed class EditorClipboardController
         return PasteText(text.AsSpan());
     }
 
-    private bool PasteText(ReadOnlySpan<char> text)
-    {
-        if (text.IsEmpty)
-        {
-            return false;
-        }
-
-        var inserted = false;
-        var lineStart = 0;
-        for (var i = 0; i < text.Length; i++)
-        {
-            var value = text[i];
-            if (value != '\r' && value != '\n')
-            {
-                continue;
-            }
-
-            var segment = text.Slice(lineStart, i - lineStart);
-            if (!segment.IsEmpty)
-            {
-                _session.InsertText(segment);
-                inserted = true;
-            }
-
-            _session.InsertParagraphBreak();
-            inserted = true;
-
-            if (value == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
-            {
-                i++;
-            }
-
-            lineStart = i + 1;
-        }
-
-        if (lineStart <= text.Length - 1)
-        {
-            var tail = text.Slice(lineStart);
-            if (!tail.IsEmpty)
-            {
-                _session.InsertText(tail);
-                inserted = true;
-            }
-        }
-
-        return inserted;
-    }
+    private bool PasteText(ReadOnlySpan<char> text) => PastePlainTextCommand.Insert(_session, text);
 
     private IReadOnlyList<ParagraphBlock> GetParagraphs()
     {

@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Primitives;
@@ -36,7 +36,7 @@ public sealed class EditorReviewCommandMap
         _router.RegisterAction(EditorReviewCommandIds.Language.Translate, (_, __) => ShowNotImplemented("Translate", "Translation is not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
         _router.RegisterAction(EditorReviewCommandIds.Language.SetLanguage, (_, payload) => SetLanguage(payload), (context, _) => HasParagraphs(context));
 
-        _router.RegisterAction(EditorReviewCommandIds.Comments.NewComment, (_, __) => InsertComment(), (context, _) => HasParagraphs(context));
+        _router.RegisterAction(EditorReviewCommandIds.Comments.NewComment, (_, payload) => InsertComment(payload), (context, _) => HasParagraphs(context));
         _router.RegisterAction(EditorReviewCommandIds.Comments.ReplyComment, (_, payload) => ReplyToComment(payload), (context, _) => HasComments(context));
         _router.RegisterAction(EditorReviewCommandIds.Comments.DeleteComment, (_, payload) => DeleteComment(payload), (context, _) => HasComments(context));
         _router.RegisterAction(EditorReviewCommandIds.Comments.ResolveComment, (_, payload) => ToggleCommentResolved(payload), (context, _) => HasComments(context));
@@ -482,17 +482,20 @@ public sealed class EditorReviewCommandMap
         public int Paragraphs;
     }
 
-    private void InsertComment()
+    private void InsertComment(object? payload)
     {
+        // 保留旧调用的默认文字，同时允许界面传入真实批注。
+        var request = payload is EditorCommentInsertRequest supplied ? supplied : new EditorCommentInsertRequest("Comment");
+        if (string.IsNullOrWhiteSpace(request.Text)) return;
         var range = ResolveCommentRange();
         var commentId = _commentCounter++;
         var definition = new CommentDefinition(commentId)
         {
-            Author = Environment.UserName,
+            Author = string.IsNullOrWhiteSpace(request.Author) ? Environment.UserName : request.Author,
             Date = DateTime.UtcNow,
             ThreadId = commentId
         };
-        definition.Blocks.Add(new ParagraphBlock("Comment"));
+        definition.Blocks.Add(new ParagraphBlock(request.Text));
         _session.Document.Comments[commentId] = definition;
 
         InsertCommentMarkers(range, commentId);

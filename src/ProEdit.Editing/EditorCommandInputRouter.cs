@@ -1,4 +1,4 @@
-using ProEdit.Documents;
+﻿using ProEdit.Documents;
 
 namespace ProEdit.Editing;
 
@@ -118,6 +118,35 @@ public sealed class EditorCommandInputRouter : IEditorInputRouter
         }
 
         var extend = (modifiers & EditorModifiers.Shift) != 0;
+        // Control 与 Option(Alt) 按词移动；删除通过一个命令快照记录，便于整步撤销。
+        var wordModifier = modifiers & ~EditorModifiers.Shift;
+        if ((wordModifier == EditorModifiers.Control || wordModifier == EditorModifiers.Alt)
+            && _session is IEditorWordNavigationSession)
+        {
+            if (key is EditorKey.Left or EditorKey.Right)
+            {
+                _dispatcher.Dispatch(new WordNavigationCommand(key == EditorKey.Right, extend, false), _session);
+                return true;
+            }
+            if (key is EditorKey.Backspace or EditorKey.Delete && !_isReadOnlyProvider())
+            {
+                _dispatcher.Dispatch(new WordNavigationCommand(key == EditorKey.Delete, false, true), _session);
+                return true;
+            }
+        }
+        // Meta 表达 macOS Command 导航：行首尾与文档首尾，并保留 Shift 扩选。
+        if ((modifiers & EditorModifiers.Meta) != 0 && (modifiers & (EditorModifiers.Control | EditorModifiers.Alt)) == 0)
+        {
+            IEditorCommand? navigation = key switch
+            {
+                EditorKey.Left => new MoveLineStartCommand(extend),
+                EditorKey.Right => new MoveLineEndCommand(extend),
+                EditorKey.Up => new MoveDocumentStartCommand(extend),
+                EditorKey.Down => new MoveDocumentEndCommand(extend),
+                _ => null
+            };
+            if (navigation is not null) { _dispatcher.Dispatch(navigation, _session); return true; }
+        }
         switch (key)
         {
             case EditorKey.Backspace:
@@ -307,7 +336,7 @@ public sealed class EditorCommandInputRouter : IEditorInputRouter
         }
 
         var modifier = (modifiers & (EditorModifiers.Control | EditorModifiers.Meta)) != 0;
-        if (!modifier)
+        if (!modifier || (modifiers & EditorModifiers.Alt) != 0)
         {
             return false;
         }
@@ -350,6 +379,18 @@ public sealed class EditorCommandInputRouter : IEditorInputRouter
         return false;
     }
 
+    // 导航本身不进入撤销栈，按词删除包含选区扩展和删除两个步骤。
+    private sealed class WordNavigationCommand(bool forward, bool extend, bool delete) : IEditorUndoableCommand
+    {
+        public bool IsUndoable => delete;
+        public void Execute(IEditorMutableSession session)
+        {
+            if (session is not IEditorWordNavigationSession navigation) return;
+            if (!delete || session.Selection.IsEmpty) navigation.MoveWord(forward, extend || delete);
+            if (delete && !session.Selection.IsEmpty) session.Backspace();
+        }
+    }
+
     private enum ClipboardCommandKind
     {
         Cut,
@@ -389,6 +430,8 @@ public sealed class EditorCommandInputRouter : IEditorInputRouter
     {
         if (pointerEvent.Kind == EditorPointerKind.Down)
         {
+            // 右键只打开上下文菜单，不破坏现有文字或表格选区。
+            if (pointerEvent.Button != EditorPointerButton.Primary) return false;
             var mode = ResolveSelectionMode(pointerEvent.Modifiers);
             if (pointerEvent.Button == EditorPointerButton.Primary && pointerEvent.ClickCount >= 2)
             {

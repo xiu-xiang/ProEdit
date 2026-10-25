@@ -1,4 +1,4 @@
-using System.Threading;
+﻿using System.Threading;
 using ProEdit.Documents;
 using ProEdit.Layout;
 using ProEdit.Primitives;
@@ -8,7 +8,7 @@ using ProEdit.Editing;
 
 namespace ProEdit.Word.Editor;
 
-public sealed class EditorController : IEditorMutableSession, IEditorBatchEdit, IEditorDirectTextEdit, IContentControlInteractionSession, IEditorLayoutRefreshService, IProofingSpanProviderHost, IEditorChangeInfo
+public sealed class EditorController : IEditorMutableSession, IEditorTableSelectionSession, IEditorWordNavigationSession, IEditorBatchEdit, IEditorDirectTextEdit, IContentControlInteractionSession, IEditorLayoutRefreshService, IProofingSpanProviderHost, IEditorChangeInfo
 {
     private readonly EditorLayoutService _layoutService;
     private readonly EditorSelectionService _selectionService;
@@ -24,6 +24,8 @@ public sealed class EditorController : IEditorMutableSession, IEditorBatchEdit, 
     public TextRange Selection => _selectionService.Selection;
     public IReadOnlyList<TextRange> SelectionRanges => _selectionService.SelectionRanges;
     public IReadOnlyList<TableSelectionRange> TableSelections => _selectionService.TableSelections;
+    /// <summary>获取鼠标整格选区中的单元格。</summary>
+    public IReadOnlyList<TableCell> SelectedTableCells => _selectionService.SelectedTableCells;
     public Guid? SelectedFloatingObjectId => _selectionService.SelectedFloatingObjectId;
     public IReadOnlyList<Guid> SelectedFloatingObjectIds => _selectionService.SelectedFloatingObjectIds;
     public IReadOnlyList<int> DirtyPages { get; private set; } = Array.Empty<int>();
@@ -539,6 +541,9 @@ public sealed class EditorController : IEditorMutableSession, IEditorBatchEdit, 
         }
     }
 
+    /// <summary>按词移动或扩展选择。</summary>
+    public void MoveWord(bool forward, bool extendSelection) => _selectionService.MoveWord(forward, extendSelection);
+
     public void MoveLeft(bool extendSelection)
     {
         _selectionService.MoveLeft(extendSelection);
@@ -604,6 +609,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorBatchEdit, 
     {
         _selectionService.SetCaretFromPoint(x, y, mode);
     }
+
+    /// <summary>按网格范围选中完整行、列或表格。</summary>
+    public void SelectTableRange(TableSelectionRange range) => _selectionService.SelectTableRange(range);
+
+    /// <summary>恢复撤销快照中的完整单元格选区。</summary>
+    public void RestoreTableSelection(TextRange selection) => _selectionService.RestoreTableSelection(selection);
 
     public void SetSelection(TextRange selection)
     {
@@ -925,6 +936,25 @@ public sealed class EditorController : IEditorMutableSession, IEditorBatchEdit, 
 
     private bool DeleteSelectionIfAny()
     {
+        if (SelectedTableCells.Count > 0)
+        {
+            // 删除整格选区仅清空选中单元格的内容，保留未选中列及表格结构。
+            var first = Selection.Normalize().Start;
+            for (var rangeIndex = SelectionRanges.Count - 1; rangeIndex >= 0; rangeIndex--)
+            {
+                var selected = SelectionRanges[rangeIndex].Normalize();
+                if (Document.TrackChangesEnabled && ApplyDeletionRevision(selected)) continue;
+                for (var index = selected.Start.ParagraphIndex; index <= selected.End.ParagraphIndex; index++)
+                {
+                    var paragraph = Document.GetParagraph(index);
+                    var start = index == selected.Start.ParagraphIndex ? selected.Start.Offset : 0;
+                    var end = index == selected.End.ParagraphIndex ? selected.End.Offset : DocumentEditHelpers.GetParagraphLength(paragraph);
+                    DeleteRangeInParagraph(paragraph, start, end);
+                }
+            }
+            _selectionService.SetCaret(first, false);
+            return true;
+        }
         if (Selection.IsEmpty)
         {
             return false;

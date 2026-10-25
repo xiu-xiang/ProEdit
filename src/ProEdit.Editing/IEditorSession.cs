@@ -1,4 +1,4 @@
-using ProEdit.Documents;
+﻿using ProEdit.Documents;
 using ProEdit.Layout;
 using ProEdit.Primitives;
 
@@ -13,6 +13,8 @@ public interface IEditorSession
     TextRange Selection { get; }
     IReadOnlyList<TextRange> SelectionRanges { get; }
     IReadOnlyList<TableSelectionRange> TableSelections { get; }
+    /// <summary>完整选中的表格单元格；普通文字选区返回空集合。</summary>
+    IReadOnlyList<TableCell> SelectedTableCells => Array.Empty<TableCell>();
     Guid? SelectedFloatingObjectId { get; }
     IReadOnlyList<Guid> SelectedFloatingObjectIds { get; }
     IReadOnlyList<int> DirtyPages { get; }
@@ -21,6 +23,12 @@ public interface IEditorSession
     event EventHandler? Changed;
 
     bool TryGetCaretPoint(out DocPoint point, out int lineIndex);
+    /// <summary>查询任意文档位置的光标几何；不支持的会话仅能查询当前插入点。</summary>
+    bool TryGetCaretPoint(TextPosition position, out DocPoint point, out int lineIndex)
+    {
+        if (position.Equals(Caret)) return TryGetCaretPoint(out point, out lineIndex);
+        point = default; lineIndex = -1; return false;
+    }
 }
 
 public interface IEditorMutableSession : IEditorSession
@@ -52,6 +60,8 @@ public interface IEditorMutableSession : IEditorSession
 
     void SetCaretFromPoint(float x, float y, bool extendSelection);
     void SetCaretFromPoint(float x, float y, SelectionUpdateMode mode);
+    /// <summary>恢复完整单元格矩形选区；不支持的会话退回普通文字选区。</summary>
+    void RestoreTableSelection(TextRange selection) => SetSelection(selection);
     void SetSelection(TextRange selection);
     void SetSelection(TextRange selection, SelectionUpdateMode mode);
     bool TrySelectWordFromPoint(float x, float y, SelectionUpdateMode mode);

@@ -122,6 +122,7 @@ public sealed class EditorFormattingStateAdapter : IFormattingState
 
             for (var i = startIndex; i <= endIndex; i++)
             {
+                if (!EditorSelectedParagraphs.Contains(_session, i)) continue;
                 var paragraph = _session.GetParagraphFast(i);
                 var paragraphLength = DocumentEditHelpers.GetParagraphLength(paragraph);
                 var startOffset = i == startIndex ? selection.Start.Offset : 0;

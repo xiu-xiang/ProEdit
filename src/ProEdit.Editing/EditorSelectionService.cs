@@ -1,4 +1,4 @@
-using ProEdit.Documents;
+﻿using ProEdit.Documents;
 using ProEdit.Layout;
 using ProEdit.Primitives;
 
@@ -10,6 +10,8 @@ public sealed class EditorSelectionService
     private readonly EditorLayoutService _layoutService;
     private readonly ITextMeasurer _measurer;
     private TextPosition _selectionAnchor;
+    private TableCellSelectionBuilder? _tableCellSelectionBuilder;
+    private readonly List<TableCell> _selectedTableCells = new();
     private readonly Dictionary<RunMetricsKey, RunMetrics> _runMetricsCache = new();
     private DocumentLayout? _cachedLayout;
     private int[][] _tablesByPage = Array.Empty<int[]>();
@@ -22,6 +24,8 @@ public sealed class EditorSelectionService
     public TextRange Selection { get; private set; }
     public IReadOnlyList<TextRange> SelectionRanges => _selectionRanges;
     public IReadOnlyList<TableSelectionRange> TableSelections => _tableSelections;
+    /// <summary>鼠标矩形选区完整选中的单元格。</summary>
+    public IReadOnlyList<TableCell> SelectedTableCells => _selectedTableCells;
     public Guid? SelectedFloatingObjectId => _selectedFloatingObjectIds.Count > 0 ? _selectedFloatingObjectIds[0] : null;
     public IReadOnlyList<Guid> SelectedFloatingObjectIds => _selectedFloatingObjectIds;
 
@@ -93,6 +97,47 @@ public sealed class EditorSelectionService
         {
             SetCaret(new TextPosition(Caret.ParagraphIndex + 1, 0), mode);
         }
+    }
+
+    /// <summary>按词边界移动；跨越空白、标点及段落边界时保持扩选锚点。</summary>
+    public void MoveWord(bool forward, bool extendSelection)
+    {
+        var mode = extendSelection ? SelectionUpdateMode.Extend : SelectionUpdateMode.Replace;
+        var layout = _layoutService.Layout;
+        var paragraphIndex = Caret.ParagraphIndex;
+        var text = DocumentEditHelpers.GetParagraphText(GetParagraphAt(layout, paragraphIndex));
+        var offset = Math.Clamp(Caret.Offset, 0, text.Length);
+        if (forward)
+        {
+            if (offset == text.Length && paragraphIndex < GetParagraphCount(layout) - 1)
+            {
+                SetCaret(new TextPosition(paragraphIndex + 1, 0), mode);
+                return;
+            }
+            // 同类非空白字符构成一个词或标点组，随后跳过空白到下一个词首。
+            if (offset < text.Length)
+            {
+                var word = IsWordChar(text[offset]);
+                while (offset < text.Length && !char.IsWhiteSpace(text[offset]) && IsWordChar(text[offset]) == word) offset++;
+                while (offset < text.Length && char.IsWhiteSpace(text[offset])) offset++;
+            }
+        }
+        else
+        {
+            if (offset == 0 && paragraphIndex > 0)
+            {
+                var previous = GetParagraphAt(layout, paragraphIndex - 1);
+                SetCaret(new TextPosition(paragraphIndex - 1, DocumentEditHelpers.GetParagraphLength(previous)), mode);
+                return;
+            }
+            while (offset > 0 && char.IsWhiteSpace(text[offset - 1])) offset--;
+            if (offset > 0)
+            {
+                var word = IsWordChar(text[offset - 1]);
+                while (offset > 0 && !char.IsWhiteSpace(text[offset - 1]) && IsWordChar(text[offset - 1]) == word) offset--;
+            }
+        }
+        SetCaret(new TextPosition(paragraphIndex, offset), mode);
     }
 
     public void MoveUp(bool extendSelection)
@@ -594,6 +639,11 @@ public sealed class EditorSelectionService
     {
         var previousRanges = CaptureSelectionRanges();
         var previousFloating = CaptureFloatingSelection();
+        if (_selectedTableCells.Count > 0)
+        {
+            _selectedTableCells.Clear();
+            _selectionRanges.Clear();
+        }
         var add = mode.HasFlag(SelectionUpdateMode.Add);
         var extend = mode.HasFlag(SelectionUpdateMode.Extend);
 
@@ -745,6 +795,7 @@ public sealed class EditorSelectionService
         _selectionAnchor = Caret;
         Selection = new TextRange(Caret, Caret);
         _selectionRanges.Clear();
+        _selectedTableCells.Clear();
         _selectionRanges.Add(Selection);
 
         UpdateTableSelections();
@@ -957,15 +1008,85 @@ public sealed class EditorSelectionService
             var line = FindTableLineAtPoint(cell.Lines, x, y);
             if (line is null)
             {
+                // 跨页合并延续区域没有绘制文本，仍可通过源单元格参与整格选择。
+                if (cell.SourceCell is { Paragraphs.Count: > 0 } source)
+                {
+                    var paragraphs = _layoutService.Layout.Paragraphs;
+                    for (var i = 0; i < paragraphs.Count; i++)
+                    {
+                        if (!ReferenceEquals(paragraphs[i], source.Paragraphs[0])) continue;
+                        SetTablePointerCaret(new TextPosition(i, 0), mode);
+                        return true;
+                    }
+                }
                 return false;
             }
 
             var offset = GetOffsetFromLine(line, x, y);
-            SetCaret(new TextPosition(line.ParagraphIndex, offset), mode);
+            SetTablePointerCaret(new TextPosition(line.ParagraphIndex, offset), mode);
             return true;
         }
 
         return false;
+    }
+
+    /// <summary>根据文档位置重新构建撤销快照中的矩形单元格选区。</summary>
+    public void RestoreTableSelection(TextRange selection)
+    {
+        SetCaret(selection.Start, SelectionUpdateMode.Replace);
+        var previous = CaptureSelectionRanges();
+        _tableCellSelectionBuilder ??= new TableCellSelectionBuilder(_document);
+        if (_tableCellSelectionBuilder.TryBuild(_layoutService.Layout, selection.Start, selection.End,
+                _selectionRanges, _selectedTableCells, out var rectangle, includeSingleCell: true))
+            ApplyTableRange(rectangle, previous);
+    }
+
+    /// <summary>从行列头选择完整单元格，支持单个空白合并格。</summary>
+    public void SelectTableRange(TableSelectionRange range)
+    {
+        var previous = CaptureSelectionRanges();
+        _tableCellSelectionBuilder ??= new TableCellSelectionBuilder(_document);
+        if (_tableCellSelectionBuilder.TryBuild(_layoutService.Layout, range, _selectionRanges, _selectedTableCells, out var rectangle))
+            ApplyTableRange(rectangle, previous);
+    }
+
+    private void ApplyTableRange(TableSelectionRange rectangle, IReadOnlyList<TextRange> previous)
+    {
+        Selection = new TextRange(_selectionRanges[0].Start, _selectionRanges[^1].End);
+        _selectionAnchor = Selection.Start;
+        Caret = Selection.End;
+        _tableSelections.Clear();
+        _tableSelections.Add(rectangle);
+        var dirty = new HashSet<int>();
+        AddDirtyPagesForRanges(dirty, previous);
+        AddDirtyPagesForRanges(dirty, _selectionRanges);
+        RaiseSelectionChanged(dirty);
+    }
+
+    private void SetTablePointerCaret(TextPosition position, SelectionUpdateMode mode)
+    {
+        if (!mode.HasFlag(SelectionUpdateMode.Extend) || mode.HasFlag(SelectionUpdateMode.Add))
+        {
+            SetCaret(position, mode);
+            return;
+        }
+        var previous = CaptureSelectionRanges();
+        _tableCellSelectionBuilder ??= new TableCellSelectionBuilder(_document);
+        if (!_tableCellSelectionBuilder.TryBuild(_layoutService.Layout, _selectionAnchor, position,
+                _selectionRanges, _selectedTableCells, out var rectangle))
+        {
+            SetCaret(position, mode);
+            return;
+        }
+        // 跨单元格拖动选择完整单元格，包括鼠标起点位于文字末端的单元格。
+        Caret = ClampPosition(position);
+        Selection = new TextRange(_selectionRanges[0].Start, _selectionRanges[^1].End);
+        _tableSelections.Clear();
+        _tableSelections.Add(rectangle);
+        var dirty = new HashSet<int>();
+        AddDirtyPagesForRanges(dirty, previous);
+        AddDirtyPagesForRanges(dirty, _selectionRanges);
+        RaiseSelectionChanged(dirty);
     }
 
     private static TableCellLine? FindTableLineAtPoint(IReadOnlyList<TableCellLine> lines, float x, float y)
@@ -1046,6 +1167,11 @@ public sealed class EditorSelectionService
     {
         var previousRanges = CaptureSelectionRanges();
         var previousFloating = CaptureFloatingSelection();
+        if (_selectedTableCells.Count > 0)
+        {
+            _selectedTableCells.Clear();
+            _selectionRanges.Clear();
+        }
         var clamped = ClampPosition(position);
         var add = mode.HasFlag(SelectionUpdateMode.Add);
         var extend = mode.HasFlag(SelectionUpdateMode.Extend);

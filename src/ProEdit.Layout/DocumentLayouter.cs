@@ -4943,6 +4943,11 @@ public sealed class DocumentLayouter
                         maxHeight = MathF.Max(maxHeight, cellHeight);
                     }
                 }
+                else
+                {
+                    // 合并延续格不参与绘制，但必须保留段落编号，避免命中及拖选映射到其他单元格。
+                    paragraphIndex += CountParagraphsInBlocks(placement.Cell.Blocks);
+                }
             }
 
             rowCanExpand[rowIndex] = true;
@@ -5106,7 +5111,7 @@ public sealed class DocumentLayouter
                     origin.Padding,
                     true,
                     origin.RowIndex,
-                    origin.ColumnIndex));
+                    origin.ColumnIndex) { SourceCell = origin.Cell });
                 continue;
             }
 
@@ -5174,7 +5179,7 @@ public sealed class DocumentLayouter
                 placement.Padding,
                 false,
                 placement.RowIndex,
-                placement.ColumnIndex));
+                placement.ColumnIndex) { SourceCell = placement.Cell });
         }
 
         var tableHeight = 0f;
@@ -11430,6 +11435,11 @@ public sealed class DocumentLayouter
         {
             ascent *= targetHeight / layout.LineHeight;
         }
+        else if (targetHeight > layout.LineHeight)
+        {
+            // 网格或最小行距产生的留白上下均分，使字形在行选区内垂直居中。
+            ascent += (targetHeight - layout.LineHeight) / 2f;
+        }
 
         return layout with { LineHeight = targetHeight, Ascent = ascent };
     }
@@ -11461,6 +11471,11 @@ public sealed class DocumentLayouter
         {
             adjustedAscent = ascent * (targetHeight / lineHeight);
         }
+        else if (targetHeight > lineHeight)
+        {
+            // 空行与常规行沿用同一居中基线计算。
+            adjustedAscent += (targetHeight - lineHeight) / 2f;
+        }
 
         return (targetHeight, adjustedAscent);
     }
@@ -11479,7 +11494,9 @@ public sealed class DocumentLayouter
                 && docGrid.Type is DocGridType.Lines or DocGridType.LinesAndChars or DocGridType.SnapToChars)
             {
                 scaleAscent = false;
-                return MathF.Max(1f, docGrid.LinePitch.Value);
+                // 大字号及混排文字可以占用多格，网格不能将实际字形高度压缩到一行之内。
+                var pitch = docGrid.LinePitch.Value;
+                return MathF.Max(1f, MathF.Ceiling(baseHeight / pitch) * pitch);
             }
 
             return baseHeight;
@@ -12595,9 +12612,10 @@ public sealed class DocumentLayouter
             return widths;
         }
 
-        if (tableWidth.HasValue)
+        // 自动宽度表格同样受可用宽度约束；单元格首选宽度不能直接撑出页面。
+        if (tableWidth.HasValue || (contentWidth > 0f && total + spacingTotal > contentWidth))
         {
-            var availableWidth = MathF.Max(0f, tableWidth.Value - spacingTotal);
+            var availableWidth = MathF.Max(0f, (tableWidth ?? contentWidth) - spacingTotal);
             if (total < availableWidth)
             {
                 DistributeExtraWidth(widths, preferredWidths, availableWidth - total);

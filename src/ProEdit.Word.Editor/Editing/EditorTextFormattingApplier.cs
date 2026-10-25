@@ -36,9 +36,24 @@ internal sealed class EditorTextFormattingApplier
         var selection = _session.Selection.Normalize();
         var trackChanges = !selection.IsEmpty && _session.Document.TrackChangesEnabled;
         RevisionInfo? revision = null;
-        var changed = selection.IsEmpty
-            ? ApplyToCaret(selection.Start, apply, clearFormatting)
-            : ApplyToRange(selection, apply, clearFormatting, trackChanges, ref revision);
+        var changed = false;
+        if (_session.SelectedTableCells.Count > 0)
+        {
+            // 列选区按独立单元格范围修改，不能使用跨列的包围范围。
+            foreach (var selected in _session.SelectionRanges)
+            {
+                var range = selected.Normalize();
+                changed |= range.IsEmpty
+                    ? ApplyToCaret(range.Start, apply, clearFormatting)
+                    : ApplyToRange(range, apply, clearFormatting, trackChanges, ref revision);
+            }
+        }
+        else
+        {
+            changed = selection.IsEmpty
+                ? ApplyToCaret(selection.Start, apply, clearFormatting)
+                : ApplyToRange(selection, apply, clearFormatting, trackChanges, ref revision);
+        }
 
         if (changed)
         {
