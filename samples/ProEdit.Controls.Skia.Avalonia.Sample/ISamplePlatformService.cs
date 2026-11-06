@@ -22,4 +22,8 @@ public interface ISamplePlatformService
     Task<string?> ReadTextAsync();
     /// <summary>写入剪贴板纯文本。</summary>
     Task WriteTextAsync(string text);
+    /// <summary>读取带格式的剪贴板片段；不支持时返回空值，由调用方读取纯文本。</summary>
+    Task<ClipboardContent?> ReadContentAsync() => Task.FromResult<ClipboardContent?>(null);
+    /// <summary>写入格式化片段；仅支持文本的平台保留纯文本回退。</summary>
+    Task WriteContentAsync(ClipboardContent content) => WriteTextAsync(ClipboardPlainTextSerializer.ToPlainText(content));
 }

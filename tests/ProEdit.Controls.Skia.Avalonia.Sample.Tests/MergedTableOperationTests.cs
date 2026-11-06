@@ -17,6 +17,37 @@ namespace ProEdit.Controls.Skia.Avalonia.Sample.Tests;
 // 合并范围、行列头选择和结构删除共用实际编辑会话，避免只检查菜单是否存在。
 public sealed class MergedTableOperationTests
 {
+    // 选中的合并格跨多个网格时，一次插入仍只新增一行或一列。
+    [AvaloniaFact]
+    public async Task SelectedMergedAreaInsertsOneRowOrColumn()
+    {
+        foreach (var command in new[] { EditorTableCommandIds.Rows.InsertAbove, EditorTableCommandIds.Rows.InsertBelow,
+                     EditorTableCommandIds.Columns.InsertLeft, EditorTableCommandIds.Columns.InsertRight })
+        foreach (var vertical in new[] { false, true })
+        {
+            using var host = Host();
+            var table = Table(host);
+            ((IEditorTableSelectionSession)host.EditorSession).SelectTableRange(vertical
+                ? new TableSelectionRange(table, 0, 2, 2, 2)
+                : new TableSelectionRange(table, 0, 0, 0, 1));
+            await host.CommandRouter.ExecuteAsync(command);
+            var rowCommand = command == EditorTableCommandIds.Rows.InsertAbove || command == EditorTableCommandIds.Rows.InsertBelow;
+            Assert.Equal(rowCommand ? 5 : 4, table.Rows.Count);
+            Assert.Equal(rowCommand ? 3 : 4, table.Properties.ColumnWidths.Count);
+            // 插入结果保存重开后保持网格数量，一次撤销恢复原始表格。
+            using var stream = new MemoryStream();
+            new DocxExporter().Save(host.Document, stream);
+            stream.Position = 0;
+            var saved = Assert.Single(new DocxImporter().Load(stream).Blocks.OfType<TableBlock>());
+            Assert.Equal(table.Rows.Count, saved.Rows.Count);
+            Assert.Equal(table.Properties.ColumnWidths.Count, saved.Properties.ColumnWidths.Count);
+            await host.CommandRouter.ExecuteAsync(EditorHomeCommandIds.Editing.Undo);
+            Assert.Equal(4, Table(host).Rows.Count);
+            Assert.Equal(3, Table(host).Properties.ColumnWidths.Count);
+            Assert.Equal(2, Table(host).Rows[0].Cells[0].ColumnSpan);
+        }
+    }
+
     [AvaloniaFact]
     public void DragAlongColumnHeadersSelectsMultipleColumns()
     {

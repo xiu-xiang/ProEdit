@@ -1,4 +1,4 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -972,7 +972,8 @@ public abstract class ProEditDocumentControlBase : Control, ILogicalScrollable
             }
 
             using var lease = leaseFeature.Lease();
-            _host.Render(lease.SkCanvas, (int)Math.Ceiling(_bounds.Width), (int)Math.Ceiling(_bounds.Height));
+            // 合成线程不得更新视口或重新排版，视口由 UI 线程的布局阶段维护。
+            _host.Render(lease.SkCanvas, (int)Math.Ceiling(_bounds.Width), (int)Math.Ceiling(_bounds.Height), updateViewport: false);
         }
 
         public bool HitTest(Point p) => _bounds.Contains(p);

@@ -11,6 +11,8 @@ public sealed class EditorSelectionService
     private readonly ITextMeasurer _measurer;
     private TextPosition _selectionAnchor;
     private TableCellSelectionBuilder? _tableCellSelectionBuilder;
+    // 仅在相同排版快照下复用选区，文档变更后必须重新构建。
+    private DocumentLayout? _tableSelectionLayout;
     private readonly List<TableCell> _selectedTableCells = new();
     private readonly Dictionary<RunMetricsKey, RunMetrics> _runMetricsCache = new();
     private DocumentLayout? _cachedLayout;
@@ -26,6 +28,8 @@ public sealed class EditorSelectionService
     public IReadOnlyList<TableSelectionRange> TableSelections => _tableSelections;
     /// <summary>鼠标矩形选区完整选中的单元格。</summary>
     public IReadOnlyList<TableCell> SelectedTableCells => _selectedTableCells;
+    /// <summary>当前表格选区的交互来源。</summary>
+    public TableSelectionKind TableSelectionKind { get; private set; }
     public Guid? SelectedFloatingObjectId => _selectedFloatingObjectIds.Count > 0 ? _selectedFloatingObjectIds[0] : null;
     public IReadOnlyList<Guid> SelectedFloatingObjectIds => _selectedFloatingObjectIds;
 
@@ -1042,16 +1046,23 @@ public sealed class EditorSelectionService
     }
 
     /// <summary>从行列头选择完整单元格，支持单个空白合并格。</summary>
-    public void SelectTableRange(TableSelectionRange range)
+    public void SelectTableRange(TableSelectionRange range) => SelectTableRange(range, TableSelectionKind.Cells);
+
+    /// <summary>记录行列头来源，即使合并格使行头与列头得到相同矩形也不混淆。</summary>
+    public void SelectTableRange(TableSelectionRange range, TableSelectionKind kind)
     {
-        var previous = CaptureSelectionRanges();
         _tableCellSelectionBuilder ??= new TableCellSelectionBuilder(_document);
+        range = _tableCellSelectionBuilder.Expand(_layoutService.Layout, range);
+        if (IsCurrentTableRange(range) && TableSelectionKind == kind) return;
+        TableSelectionKind = kind;
+        var previous = CaptureSelectionRanges();
         if (_tableCellSelectionBuilder.TryBuild(_layoutService.Layout, range, _selectionRanges, _selectedTableCells, out var rectangle))
             ApplyTableRange(rectangle, previous);
     }
 
     private void ApplyTableRange(TableSelectionRange rectangle, IReadOnlyList<TextRange> previous)
     {
+        _tableSelectionLayout = _layoutService.Layout;
         Selection = new TextRange(_selectionRanges[0].Start, _selectionRanges[^1].End);
         _selectionAnchor = Selection.Start;
         Caret = Selection.End;
@@ -1070,15 +1081,24 @@ public sealed class EditorSelectionService
             SetCaret(position, mode);
             return;
         }
-        var previous = CaptureSelectionRanges();
         _tableCellSelectionBuilder ??= new TableCellSelectionBuilder(_document);
-        if (!_tableCellSelectionBuilder.TryBuild(_layoutService.Layout, _selectionAnchor, position,
-                _selectionRanges, _selectedTableCells, out var rectangle))
+        if (!_tableCellSelectionBuilder.TryGetRectangle(_layoutService.Layout, _selectionAnchor, position, out var rectangle))
         {
             SetCaret(position, mode);
             return;
         }
+        // 单元格选区的高亮与格内文字偏移无关；仅更新拖动端点，不重复刷新整个选区。
+        if (IsCurrentTableRange(rectangle))
+        {
+            Caret = ClampPosition(position);
+            return;
+        }
+        var previous = CaptureSelectionRanges();
+        if (!_tableCellSelectionBuilder.TryBuild(_layoutService.Layout, rectangle,
+                _selectionRanges, _selectedTableCells, out rectangle)) return;
+        _tableSelectionLayout = _layoutService.Layout;
         // 跨单元格拖动选择完整单元格，包括鼠标起点位于文字末端的单元格。
+        TableSelectionKind = TableSelectionKind.Cells;
         Caret = ClampPosition(position);
         Selection = new TextRange(_selectionRanges[0].Start, _selectionRanges[^1].End);
         _tableSelections.Clear();
@@ -1089,6 +1109,11 @@ public sealed class EditorSelectionService
         RaiseSelectionChanged(dirty);
     }
 
+    // 相同矩形只在选中单元格集合有效且排版未变化时才可以复用。
+    private bool IsCurrentTableRange(TableSelectionRange rectangle) =>
+        ReferenceEquals(_tableSelectionLayout, _layoutService.Layout) && _selectedTableCells.Count > 0 &&
+        _tableSelections.Count == 1 && _tableSelections[0] == rectangle;
+
     private static TableCellLine? FindTableLineAtPoint(IReadOnlyList<TableCellLine> lines, float x, float y)
     {
         if (lines.Count == 0)
@@ -1096,6 +1121,8 @@ public sealed class EditorSelectionService
             return null;
         }
 
+        TableCellLine? nearest = null;
+        var nearestDistance = float.MaxValue;
         foreach (var line in lines)
         {
             if (DocTextDirectionHelpers.IsVertical(line.TextDirection))
@@ -1112,9 +1139,16 @@ public sealed class EditorSelectionService
             {
                 return line;
             }
+            // 段间距内按垂直距离选最近行，避免回退到最后一段造成光标跳跃。
+            var distance = y < line.Y ? line.Y - y : y - line.Y - line.LineHeight;
+            if (distance < nearestDistance)
+            {
+                nearestDistance = distance;
+                nearest = line;
+            }
         }
 
-        return y < lines[0].Y ? lines[0] : lines[^1];
+        return nearest ?? (y < lines[0].Y ? lines[0] : lines[^1]);
     }
 
     private int GetOffsetFromLine(TableCellLine line, float x, float y)
@@ -2532,6 +2566,7 @@ public sealed class EditorSelectionService
 
     private void UpdateTableSelections()
     {
+        TableSelectionKind = TableSelectionKind.Cells;
         _tableSelections.Clear();
         if (_selectionRanges.Count == 0 || _document.ParagraphCount == 0)
         {

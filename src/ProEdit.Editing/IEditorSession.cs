@@ -15,6 +15,8 @@ public interface IEditorSession
     IReadOnlyList<TableSelectionRange> TableSelections { get; }
     /// <summary>完整选中的表格单元格；普通文字选区返回空集合。</summary>
     IReadOnlyList<TableCell> SelectedTableCells => Array.Empty<TableCell>();
+    /// <summary>完整单元格选区的交互来源；普通文本选区按单元格处理。</summary>
+    TableSelectionKind TableSelectionKind => TableSelectionKind.Cells;
     Guid? SelectedFloatingObjectId { get; }
     IReadOnlyList<Guid> SelectedFloatingObjectIds { get; }
     IReadOnlyList<int> DirtyPages { get; }

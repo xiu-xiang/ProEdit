@@ -23,6 +23,7 @@ public sealed class SampleEditorViewModel : ReactiveObject
     private string _documentName = "未命名文档";
     private bool _busy;
     private bool _isRibbonExpanded;
+    private bool _showDeleteRows = true, _showDeleteColumns = true;
     private string _tableRows = "3", _tableColumns = "3", _commentText = "", _headerText = "", _footerText = "";
 
     /// <summary>创建示例状态与命令。</summary>
@@ -148,6 +149,10 @@ public sealed class SampleEditorViewModel : ReactiveObject
     public string Symbol { get => _symbol; set => this.RaiseAndSetIfChanged(ref _symbol, value); }
     /// <summary>文件操作期间禁止编辑，避免导出快照发生变化。</summary>
     public bool IsAvailable => !_busy;
+    /// <summary>列头选区屏蔽删除整行。</summary>
+    public bool ShowDeleteRows => _showDeleteRows;
+    /// <summary>行头选区屏蔽删除整列。</summary>
+    public bool ShowDeleteColumns => _showDeleteColumns;
     /// <summary>执行编辑器内置命令。</summary>
     public ReactiveCommand<string, Unit> ExecuteCommand { get; }
     /// <summary>导入 DOCX。</summary>
@@ -183,12 +188,14 @@ public sealed class SampleEditorViewModel : ReactiveObject
         _host.Changed += OnHostChanged;
         UpdateObservedComments();
         EditorDocument = host.Document;
+        UpdateTableMenu();
         this.RaisePropertyChanged(nameof(Styles));
         this.RaisePropertyChanged(nameof(Comments));
     }
 
     private void OnHostChanged(object? sender, EventArgs args)
     {
+        UpdateTableMenu();
         // 普通移动选区不分配批注列表；撤销替换了批注对象时才通知界面。
         var comments = Host.Document.Comments;
         var changed = comments.Count != _observedComments.Count;
@@ -199,6 +206,14 @@ public sealed class SampleEditorViewModel : ReactiveObject
         if (!changed) return;
         UpdateObservedComments();
         this.RaisePropertyChanged(nameof(Comments));
+    }
+
+    // 用编译绑定驱动菜单显示，视图不处理表格选择业务。
+    private void UpdateTableMenu()
+    {
+        // 仅在方向真正变化时通知菜单，避免拖选时新增无效的绑定刷新。
+        this.RaiseAndSetIfChanged(ref _showDeleteRows, _host?.EditorSession.TableSelectionKind != TableSelectionKind.Columns, nameof(ShowDeleteRows));
+        this.RaiseAndSetIfChanged(ref _showDeleteColumns, _host?.EditorSession.TableSelectionKind != TableSelectionKind.Rows, nameof(ShowDeleteColumns));
     }
 
     private void UpdateObservedComments()
@@ -281,18 +296,27 @@ public sealed class SampleEditorViewModel : ReactiveObject
 
     private async Task ClipboardAsync(string action)
     {
-        if (action == "paste")
+        if (action is "paste" or "pasteText")
         {
             if (Host.IsReadOnly) throw new InvalidOperationException("当前文档为只读。");
+            if (action == "paste" && await _platform.ReadContentAsync() is { } content)
+            {
+                Host.Commands.Dispatch(new PasteClipboardContentCommand(content), Host.EditorSession);
+                return;
+            }
             var text = await _platform.ReadTextAsync();
             if (!string.IsNullOrEmpty(text)) Host.Commands.Dispatch(new PastePlainTextCommand(text), Host.EditorSession);
             return;
         }
         if (action == "cut" && Host.IsReadOnly) throw new InvalidOperationException("当前文档为只读。");
-        if (Host.TryGetService<ISelectionTextService>(out var selection) && selection.TryGetSelectionText(out var selected))
+        if (Host.TryGetService<IClipboardService>(out var clipboard))
         {
-            await _platform.WriteTextAsync(selected);
-            if (action == "cut") Host.Backspace();
+            // 在等待系统剪贴板前捕获选区，异步焦点变化不能改变剪切目标。
+            var deletion = action == "cut" ? new DeleteClipboardSelectionCommand(Host.EditorSession) : null;
+            var controller = new EditorClipboardController(Host.EditorSession, clipboard);
+            if (!controller.TryBuildSelectionContent(out var content)) return;
+            await _platform.WriteContentAsync(content);
+            if (deletion is not null) Host.Commands.Dispatch(deletion, Host.EditorSession);
         }
     }
 

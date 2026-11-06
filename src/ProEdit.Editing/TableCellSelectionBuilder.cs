@@ -15,6 +15,14 @@ internal sealed class TableCellSelectionBuilder(Document document)
     public bool TryBuild(DocumentLayout layout, TextPosition anchor, TextPosition caret,
         List<TextRange> ranges, List<TableCell> cells, out TableSelectionRange rectangle, bool includeSingleCell = false)
     {
+        if (!TryGetRectangle(layout, anchor, caret, out rectangle, includeSingleCell)) return false;
+        return TryBuild(layout, rectangle, ranges, cells, out rectangle);
+    }
+
+    // 先仅计算几何范围，供拖动路径跳过未改变的选区，避免重建文本范围和高亮集合。
+    public bool TryGetRectangle(DocumentLayout layout, TextPosition anchor, TextPosition caret,
+        out TableSelectionRange rectangle, bool includeSingleCell = false)
+    {
         rectangle = default;
         var first = document.GetParagraphLocation(anchor.ParagraphIndex);
         var last = document.GetParagraphLocation(caret.ParagraphIndex);
@@ -23,8 +31,16 @@ internal sealed class TableCellSelectionBuilder(Document document)
         EnsureEntries(layout, first.Table);
         var start = _geometry!.GetCellRange(first.Cell);
         var end = _geometry.GetCellRange(last.Cell);
-        return TryBuild(layout, new TableSelectionRange(first.Table, Math.Min(start.RowStart, end.RowStart), Math.Max(start.RowEnd, end.RowEnd),
-            Math.Min(start.ColumnStart, end.ColumnStart), Math.Max(start.ColumnEnd, end.ColumnEnd)), ranges, cells, out rectangle);
+        rectangle = _geometry.Expand(new TableSelectionRange(first.Table, Math.Min(start.RowStart, end.RowStart), Math.Max(start.RowEnd, end.RowEnd),
+            Math.Min(start.ColumnStart, end.ColumnStart), Math.Max(start.ColumnEnd, end.ColumnEnd)));
+        return true;
+    }
+
+    // 行列头同样先归一化合并范围，再决定是否需要通知界面。
+    public TableSelectionRange Expand(DocumentLayout layout, TableSelectionRange requested)
+    {
+        EnsureEntries(layout, requested.Table);
+        return _geometry!.Expand(requested);
     }
 
     public bool TryBuild(DocumentLayout layout, TableSelectionRange requested,

@@ -12,6 +12,14 @@ namespace ProEdit.Controls.Skia.Avalonia.Sample;
 /// <summary>通过 Avalonia 存储提供器实现跨平台文件操作。</summary>
 public sealed class SamplePlatformService(Func<TopLevel?> owner, ISampleDocumentStorage storage) : ISamplePlatformService
 {
+    // 使用跨平台数据格式，DOCX 保留完整文档模型，HTML 供其他编辑器读取。
+    private static readonly DataFormat<byte[]> DocxFormat = DataFormat.CreateBytesPlatformFormat("application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    private static readonly DataFormat<byte[]> DocxMacFormat = DataFormat.CreateBytesPlatformFormat("org.openxmlformats.wordprocessingml.document");
+    private static readonly DataFormat<byte[]> DocxWindowsFormat = DataFormat.CreateBytesPlatformFormat("Office Open XML");
+    private static readonly DataFormat<string> HtmlFormat = DataFormat.CreateStringPlatformFormat("text/html");
+    private static readonly DataFormat<string> RtfFormat = DataFormat.CreateStringPlatformFormat("text/rtf");
+    private static readonly DataFormat<string> HtmlWindowsFormat = DataFormat.CreateStringPlatformFormat("HTML Format");
+    private static readonly DataFormat<string> RtfWindowsFormat = DataFormat.CreateStringPlatformFormat("Rich Text Format");
     private ISampleDocumentFile? _currentFile;
     /// <inheritdoc />
     public string? CurrentDocumentName => _currentFile?.Name;
@@ -119,4 +127,56 @@ public sealed class SamplePlatformService(Func<TopLevel?> owner, ISampleDocument
     public async Task<string?> ReadTextAsync() => await (Owner.Clipboard ?? throw new InvalidOperationException("剪贴板不可用。")).TryGetTextAsync();
     /// <inheritdoc />
     public async Task WriteTextAsync(string text) => await (Owner.Clipboard ?? throw new InvalidOperationException("剪贴板不可用。")).SetTextAsync(text);
+
+    /// <inheritdoc />
+    public async Task WriteContentAsync(ClipboardContent content)
+    {
+        var clipboard = Owner.Clipboard ?? throw new InvalidOperationException("剪贴板不可用。");
+        var document = ClipboardDocumentConverter.ToDocument(content);
+        using var buffer = new MemoryStream();
+        new DocxExporter().Save(document, buffer);
+        var bytes = buffer.ToArray();
+        var item = new DataTransferItem();
+        item.Set(DataFormat.Text, ClipboardPlainTextSerializer.ToPlainText(content));
+        item.Set(DocxFormat, bytes);
+        item.Set(DocxMacFormat, bytes);
+        item.Set(DocxWindowsFormat, bytes);
+        var html = ClipboardHtmlSerializer.ToHtml(document);
+        var rtf = ClipboardRtfSerializer.ToRtf(document);
+        item.Set(HtmlFormat, html);
+        item.Set(HtmlWindowsFormat, ClipboardHtmlSerializer.ToClipboardHtml(html));
+        item.Set(RtfFormat, rtf);
+        item.Set(RtfWindowsFormat, rtf);
+        var transfer = new DataTransfer();
+        transfer.Add(item);
+        // 等待系统确认写入，调用方随后才能删除原文；异常应传回界面。
+        await clipboard.SetDataAsync(transfer);
+    }
+
+    /// <inheritdoc />
+    public async Task<ClipboardContent?> ReadContentAsync()
+    {
+        var clipboard = Owner.Clipboard ?? throw new InvalidOperationException("剪贴板不可用。");
+        using var transfer = await clipboard.TryGetDataAsync();
+        if (transfer is null) return null;
+        foreach (var item in transfer.Items)
+        {
+            foreach (var format in new[] { DocxFormat, DocxMacFormat, DocxWindowsFormat })
+            {
+                if (!item.Contains(format)) continue;
+                if (await item.TryGetValueAsync(format) is not { Length: > 0 } bytes) continue;
+                using var buffer = new MemoryStream(bytes, writable: false);
+                return ClipboardDocumentConverter.FromDocument(new DocxImporter().Load(buffer));
+            }
+            foreach (var format in new[] { RtfFormat, RtfWindowsFormat })
+                if (item.Contains(format) && await item.TryGetValueAsync(format) is { } rtf &&
+                    ClipboardRtfSerializer.TryParse(rtf, out var rtfDocument))
+                    return ClipboardDocumentConverter.FromDocument(rtfDocument);
+            foreach (var format in new[] { HtmlFormat, HtmlWindowsFormat })
+                if (item.Contains(format) && await item.TryGetValueAsync(format) is { } html &&
+                    ClipboardHtmlSerializer.TryParse(html, out var htmlDocument))
+                    return ClipboardDocumentConverter.FromDocument(htmlDocument);
+        }
+        return null;
+    }
 }

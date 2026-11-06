@@ -21,7 +21,8 @@ public sealed class EditorClipboardServiceAdapter : IClipboardService
         _formats = supportedFormats ?? DefaultFormats;
     }
 
-    public bool CanCopy => !_session.Selection.IsEmpty || _session.SelectedFloatingObjectId.HasValue;
+    // 空单元格也有表格结构，复制能力不能只由文本长度决定。
+    public bool CanCopy => !_session.Selection.IsEmpty || _session.SelectedTableCells.Count > 0 || _session.SelectedFloatingObjectId.HasValue;
     public bool CanCut => CanCopy;
     public bool CanPaste => _canPasteEvaluator?.Invoke() ?? !string.IsNullOrEmpty(_textBuffer) || _content is not null;
     public IReadOnlyList<string> SupportedFormats => _formats;

@@ -1,4 +1,4 @@
-﻿<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -31,7 +31,8 @@
           <MenuItem Header="重做" Command="{Binding ExecuteCommand}" CommandParameter="edit.redo"/>
           <MenuItem Header="复制" Command="{Binding ClipboardCommand}" CommandParameter="copy"/>
           <MenuItem Header="剪切" Command="{Binding ClipboardCommand}" CommandParameter="cut"/>
-          <MenuItem Header="粘贴文本" Command="{Binding ClipboardCommand}" CommandParameter="paste"/>
+          <MenuItem Header="粘贴（保留格式）" Command="{Binding ClipboardCommand}" CommandParameter="paste"/>
+          <MenuItem Header="仅粘贴文本" Command="{Binding ClipboardCommand}" CommandParameter="pasteText"/>
           <MenuItem Header="全选" Command="{Binding ExecuteCommand}" CommandParameter="edit.select.all"/>
           <MenuItem Header="格式刷" Command="{Binding ExecuteCommand}" CommandParameter="clipboard.formatPainter.toggle"/>
         </MenuItem>
@@ -93,9 +94,13 @@
         </WrapPanel>
       </Expander>
       <WrapPanel Margin="12,6" ItemSpacing="8" LineSpacing="6">
+        <!-- 颜色按钮保留编辑器焦点，直接作用于当前文字或整格选区。 -->
+        <Button Content="字体红色" Focusable="False" Command="{Binding ApplyOptionCommand}" CommandParameter="red"/>
+        <Button Content="字体黑色" Focusable="False" Command="{Binding ApplyOptionCommand}" CommandParameter="black"/>
+        <Button Content="黄色背景" Focusable="False" Command="{Binding ApplyOptionCommand}" CommandParameter="yellow"/>
         <StackPanel Spacing="4">
           <StackPanel Orientation="Horizontal" Spacing="4">
-            <Button Content="粘贴文本" Focusable="False" Command="{Binding ClipboardCommand}" CommandParameter="paste"/>
+            <Button Content="粘贴" Focusable="False" Command="{Binding ClipboardCommand}" CommandParameter="paste"/>
             <Button Content="剪切" Focusable="False" Command="{Binding ClipboardCommand}" CommandParameter="cut"/>
             <Button Content="复制" Focusable="False" Command="{Binding ClipboardCommand}" CommandParameter="copy"/>
           </StackPanel>
@@ -195,15 +200,16 @@
                 <ContextMenu x:DataType="local:SampleEditorViewModel">
                   <MenuItem Header="剪切" Command="{Binding ClipboardCommand}" CommandParameter="cut"/>
                   <MenuItem Header="复制" Command="{Binding ClipboardCommand}" CommandParameter="copy"/>
-                  <MenuItem Header="粘贴文本" Command="{Binding ClipboardCommand}" CommandParameter="paste"/>
+                  <MenuItem Header="粘贴（保留格式）" Command="{Binding ClipboardCommand}" CommandParameter="paste"/>
+                  <MenuItem Header="仅粘贴文本" Command="{Binding ClipboardCommand}" CommandParameter="pasteText"/>
                   <Separator/>
                   <MenuItem Header="上方插入行" Command="{Binding ExecuteCommand}" CommandParameter="table.rows.insertAbove"/>
                   <MenuItem Header="下方插入行" Command="{Binding ExecuteCommand}" CommandParameter="table.rows.insertBelow"/>
                   <MenuItem Header="左侧插入列" Command="{Binding ExecuteCommand}" CommandParameter="table.columns.insertLeft"/>
                   <MenuItem Header="右侧插入列" Command="{Binding ExecuteCommand}" CommandParameter="table.columns.insertRight"/>
                   <Separator/>
-                  <MenuItem Header="删除整行" Command="{Binding ExecuteCommand}" CommandParameter="table.rows.delete"/>
-                  <MenuItem Header="删除整列" Command="{Binding ExecuteCommand}" CommandParameter="table.columns.delete"/>
+                  <MenuItem Header="删除整行" IsVisible="{Binding ShowDeleteRows}" Command="{Binding ExecuteCommand}" CommandParameter="table.rows.delete"/>
+                  <MenuItem Header="删除整列" IsVisible="{Binding ShowDeleteColumns}" Command="{Binding ExecuteCommand}" CommandParameter="table.columns.delete"/>
                   <MenuItem Header="删除表格" Command="{Binding ExecuteCommand}" CommandParameter="table.delete.table"/>
                   <Separator/>
                   <MenuItem Header="全选" Command="{Binding ExecuteCommand}" CommandParameter="edit.select.all"/>

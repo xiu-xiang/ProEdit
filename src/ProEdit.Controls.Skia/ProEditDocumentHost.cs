@@ -1,4 +1,4 @@
-﻿using SkiaSharp;
+using SkiaSharp;
 using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Layout;
@@ -825,10 +825,12 @@ public sealed class ProEditDocumentHost : IEditorViewOptionsService, IEditorZoom
     /// <param name="canvas">The target canvas.</param>
     /// <param name="width">The target width in screen units.</param>
     /// <param name="height">The target height in screen units.</param>
-    public void Render(SKCanvas canvas, int width, int height)
+    /// <param name="updateViewport">是否在绘制前更新视口；合成线程绘制时须为 false。</param>
+    public void Render(SKCanvas canvas, int width, int height, bool updateViewport = true)
     {
         ArgumentNullException.ThrowIfNull(canvas);
-        SetViewport(width, height);
+        // 合成绘制仅消费布局，避免整数画布尺寸与小数控件尺寸交替触发排版。
+        if (updateViewport) SetViewport(width, height);
         UpdateRenderOptions(width, height);
 
         canvas.Save();

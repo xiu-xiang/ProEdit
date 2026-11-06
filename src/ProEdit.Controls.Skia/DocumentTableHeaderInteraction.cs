@@ -23,7 +23,7 @@ internal sealed class DocumentTableHeaderInteraction(ProEditDocumentHost host) :
         {
             _anchor = FindHit(pointer.X, pointer.Y);
             if (_anchor is not { } hit) return false;
-            selection.SelectTableRange(hit.Range);
+            selection.SelectTableRange(hit.Range, SelectionKind(hit.Kind));
             return true;
         }
         if (_anchor is not { } anchor) return false;
@@ -35,12 +35,20 @@ internal sealed class DocumentTableHeaderInteraction(ProEditDocumentHost host) :
                 {
                     RowStart = Math.Min(anchor.Range.RowStart, last.Range.RowStart), RowEnd = Math.Max(anchor.Range.RowEnd, last.Range.RowEnd),
                     ColumnStart = Math.Min(anchor.Range.ColumnStart, last.Range.ColumnStart), ColumnEnd = Math.Max(anchor.Range.ColumnEnd, last.Range.ColumnEnd)
-                });
+                }, SelectionKind(anchor.Kind));
             return true;
         }
         if (pointer.Kind == EditorPointerKind.Up) { Cancel(); return true; }
         return false;
     }
+
+    // 行列头意图独立于合并后的矩形边界。
+    private static TableSelectionKind SelectionKind(int kind) => kind switch
+    {
+        1 => TableSelectionKind.Columns,
+        2 => TableSelectionKind.Rows,
+        _ => TableSelectionKind.Table
+    };
 
     private Hit? FindHit(float x, float y)
     {

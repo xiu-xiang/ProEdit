@@ -22,11 +22,13 @@ public sealed class EditorTableCommandMap
     {
         _router.RegisterAction(EditorTableCommandIds.Rows.InsertAbove, (_, __) => InsertRow(insertAbove: true), CanEditTable);
         _router.RegisterAction(EditorTableCommandIds.Rows.InsertBelow, (_, __) => InsertRow(insertAbove: false), CanEditTable);
-        _router.RegisterAction(EditorTableCommandIds.Rows.Delete, (_, __) => DeleteRow(), CanEditTable);
+        _router.RegisterAction(EditorTableCommandIds.Rows.Delete, (_, __) => DeleteRow(),
+            (context, payload) => CanEditTable(context, payload) && _session.TableSelectionKind != TableSelectionKind.Columns);
 
         _router.RegisterAction(EditorTableCommandIds.Columns.InsertLeft, (_, __) => InsertColumn(insertLeft: true), CanEditTable);
         _router.RegisterAction(EditorTableCommandIds.Columns.InsertRight, (_, __) => InsertColumn(insertLeft: false), CanEditTable);
-        _router.RegisterAction(EditorTableCommandIds.Columns.Delete, (_, __) => DeleteColumn(), CanEditTable);
+        _router.RegisterAction(EditorTableCommandIds.Columns.Delete, (_, __) => DeleteColumn(),
+            (context, payload) => CanEditTable(context, payload) && _session.TableSelectionKind != TableSelectionKind.Rows);
 
         _router.RegisterAction(EditorTableCommandIds.Delete.Table, (_, __) => DeleteTable(), CanEditTable);
 
@@ -167,12 +169,9 @@ public sealed class EditorTableCommandMap
         insertIndex = Math.Clamp(insertIndex, 0, table.Rows.Count);
         var templateIndex = insertAbove ? rowStart : Math.Clamp(rowEnd, 0, table.Rows.Count - 1);
         var templateRow = table.Rows[templateIndex];
-        var count = _session.SelectedTableCells.Count > 0 ? rowEnd - rowStart + 1 : 1;
-        for (var i = 0; i < count; i++)
-        {
-            var newRow = BuildRowFromTemplate(table, templateRow, insertIndex + i);
-            table.Rows.Insert(insertIndex + i, newRow);
-        }
+        // 合并范围只决定插入边界，一次命令始终新增一行，避免将合并跨度当作数量。
+        var newRow = BuildRowFromTemplate(table, templateRow, insertIndex);
+        table.Rows.Insert(insertIndex, newRow);
 
         _session.RefreshLayout();
     }
@@ -206,11 +205,8 @@ public sealed class EditorTableCommandMap
         }
 
         var insertIndex = insertLeft ? columnStart : columnEnd + 1;
-        var count = _session.SelectedTableCells.Count > 0 ? columnEnd - columnStart + 1 : 1;
-        for (var i = 0; i < count; i++)
-        {
-            InsertColumnAt(table, insertIndex + i);
-        }
+        // 选区跨度不代表插入数量，左右插入操作均只增加一列。
+        InsertColumnAt(table, insertIndex);
 
         SynchronizeColumnMetrics(table);
         _session.RefreshLayout();

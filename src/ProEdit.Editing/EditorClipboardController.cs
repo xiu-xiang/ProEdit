@@ -75,6 +75,13 @@ public sealed class EditorClipboardController
             return true;
         }
 
+        // 保留矩形选区交给会话一次清空，逐段重设选区会丢失整格语义。
+        if (_session.SelectedTableCells.Count > 0)
+        {
+            _session.Backspace();
+            return true;
+        }
+
         var selectionRanges = GetNormalizedSelectionRanges();
         if (selectionRanges.Length > 0)
         {
@@ -110,6 +117,16 @@ public sealed class EditorClipboardController
             return ClipboardContent.FromFloatingObjects(floatingObjects);
         }
 
+        // 每个完整单元格都有独立文本范围，不能用文本范围数量决定是否复制表格。
+        if (_session.SelectedTableCells.Count > 0 && _session.TableSelections.Count > 0)
+        {
+            var tableFragment = new ClipboardDocumentFragment();
+            foreach (var range in _session.TableSelections)
+                tableFragment.Blocks.Add(BuildTableSelection(range.Table, range.RowStart, range.RowEnd, range.ColumnStart, range.ColumnEnd));
+            PopulateResources(_session.Document, tableFragment);
+            return ClipboardContent.FromFragment(tableFragment);
+        }
+
         var selectionRanges = GetNormalizedSelectionRanges();
         if (selectionRanges.Length == 0)
         {
@@ -117,6 +134,7 @@ public sealed class EditorClipboardController
         }
 
         if (selectionRanges.Length == 1
+            && selectionRanges[0].Start.ParagraphIndex != selectionRanges[0].End.ParagraphIndex
             && _tableSelectionProvider is not null
             && _tableSelectionProvider.TryGetSnapshot(out var tableSnapshot))
         {
@@ -178,8 +196,18 @@ public sealed class EditorClipboardController
             (startIndex, endIndex) = (endIndex, startIndex);
         }
 
+        // 跨独立表格选择时整表克隆，避免把表格拆成一串段落。
+        var wholeTables = new Dictionary<int, (TableBlock Table, int End)>();
+        var paragraphIndex = 0;
+        CollectWholeTables(_session.Document.Blocks, selection, ref paragraphIndex, wholeTables);
         for (var i = startIndex; i <= endIndex; i++)
         {
+            if (wholeTables.TryGetValue(i, out var whole))
+            {
+                target.Add(DocumentClone.CloneBlock(whole.Table));
+                i = whole.End;
+                continue;
+            }
             var paragraph = paragraphs[i];
             var paragraphLength = DocumentEditHelpers.GetParagraphLength(paragraph);
             var startOffset = i == startIndex ? selection.Start.Offset : 0;
@@ -196,6 +224,26 @@ public sealed class EditorClipboardController
 
             var sliced = BuildParagraphFragment(paragraph, startOffset, endOffset);
             target.Add(sliced);
+        }
+    }
+
+    // 只收集完全包含的最外层表格，嵌套表格随父表一次复制。
+    private void CollectWholeTables(IReadOnlyList<Block> blocks, TextRange selection, ref int index,
+        Dictionary<int, (TableBlock Table, int End)> result)
+    {
+        foreach (var block in blocks)
+        {
+            if (block is ParagraphBlock) { index++; continue; }
+            if (block is not TableBlock table) continue;
+            var start = index;
+            foreach (var row in table.Rows)
+            foreach (var cell in row.Cells) CollectWholeTables(cell.Blocks, selection, ref index, result);
+            var end = index - 1;
+            if (end < start || selection.Start > new TextPosition(start, 0) ||
+                selection.End < new TextPosition(end, DocumentEditHelpers.GetParagraphLength(_session.Document.GetParagraph(end)))) continue;
+            // 父表被复制时，嵌套表格不再单独输出。
+            for (var nested = start; nested <= end; nested++) result.Remove(nested);
+            result[start] = (table, end);
         }
     }
 
@@ -303,6 +351,10 @@ public sealed class EditorClipboardController
             return false;
         }
 
+        // 在资源合并前校验目标合并格边界，失败时不留下半次粘贴产生的样式变更。
+        var tablePaste = blocks.Count == 1 && blocks[0] is TableBlock sourceTable &&
+            TableClipboardPaste.TryPaste(_session, sourceTable, validateOnly: true);
+
         if (mode == ClipboardPasteMode.MatchDestination)
         {
             var destination = ResolveDestinationFormatting();
@@ -314,6 +366,8 @@ public sealed class EditorClipboardController
             ApplyResources(fragment.Resources, _session.Document, blocks, mode);
         }
 
+        // 表格片段在目标表内按网格覆盖，普通段落仍使用原有插入流程。
+        if (tablePaste && blocks[0] is TableBlock table && TableClipboardPaste.TryPaste(_session, table)) return true;
         InsertBlocksAtCaret(blocks);
         return true;
     }
@@ -548,9 +602,10 @@ public sealed class EditorClipboardController
         };
         CopyTableCellProperties(source.Properties, clone.Properties);
 
-        foreach (var paragraph in source.Paragraphs)
+        // 保留单元格内的嵌套表格及段落顺序。
+        foreach (var block in source.Blocks)
         {
-            clone.Paragraphs.Add((ParagraphBlock)DocumentClone.CloneBlock(paragraph));
+            clone.Blocks.Add(DocumentClone.CloneBlock(block));
         }
 
         foreach (var metadata in source.Metadata)
@@ -1617,6 +1672,16 @@ public sealed class EditorClipboardController
             document.Blocks.Add(new ParagraphBlock());
         }
 
+        // 纯段落片段按文字插入当前容器；格内文字粘贴不能逃逸到表格之后。
+        var paragraphsOnly = true;
+        foreach (var block in blocks)
+            if (block is not ParagraphBlock) { paragraphsOnly = false; break; }
+        if (paragraphsOnly)
+        {
+            InsertParagraphsAtCaret(blocks);
+            return;
+        }
+
         var location = document.GetParagraphLocation(_session.Caret.ParagraphIndex);
         if (location.IsInTable)
         {
@@ -1675,6 +1740,32 @@ public sealed class EditorClipboardController
 
         var paragraphIndex = FindParagraphIndex(paragraph);
         _session.SetSelection(new TextRange(new TextPosition(paragraphIndex, 0), new TextPosition(paragraphIndex, 0)));
+        _session.RefreshLayout();
+    }
+
+    // 格内与普通段落共用同一插入路径，保留运行格式及多段落边界。
+    private void InsertParagraphsAtCaret(IReadOnlyList<Block> blocks)
+    {
+        for (var index = 0; index < blocks.Count; index++)
+        {
+            if (index > 0) _session.InsertParagraphBreak();
+            var source = (ParagraphBlock)blocks[index];
+            var destination = _session.Document.GetParagraph(_session.Caret.ParagraphIndex);
+            var offset = _session.Caret.Offset;
+            if (index > 0 || DocumentEditHelpers.GetParagraphLength(destination) == 0)
+            {
+                CopyParagraphProperties(source.Properties, destination.Properties);
+                destination.StyleId = source.StyleId;
+                destination.ListInfo = source.ListInfo?.Clone();
+            }
+            if (source.Inlines.Count > 0) _session.InsertInlines(source.Inlines);
+            else if (!string.IsNullOrEmpty(source.Text)) _session.InsertText(source.Text.AsSpan());
+            foreach (var floating in source.FloatingObjects)
+            {
+                floating.Anchor.AnchorOffset += offset;
+                destination.FloatingObjects.Add(floating);
+            }
+        }
         _session.RefreshLayout();
     }
 
@@ -1931,6 +2022,8 @@ public sealed class EditorClipboardController
         target.CellPadding = source.CellPadding;
         target.ShadingColor = source.ShadingColor;
         target.Look = source.Look?.Clone();
+        // 调用方已克隆表格属性，浮动位置也随选区片段保留。
+        target.FloatingAnchor = source.FloatingAnchor;
         target.Borders.Top = source.Borders.Top?.Clone();
         target.Borders.Bottom = source.Borders.Bottom?.Clone();
         target.Borders.Left = source.Borders.Left?.Clone();
@@ -1952,6 +2045,9 @@ public sealed class EditorClipboardController
 
     private static void CopyTableCellProperties(TableCellProperties source, TableCellProperties target)
     {
+        // 宽度与内容格式一起复制，保留来源单元格的布局约束。
+        target.PreferredWidth = source.PreferredWidth;
+        target.PreferredWidthUnit = source.PreferredWidthUnit;
         target.Padding = source.Padding;
         target.ShadingColor = source.ShadingColor;
         target.VerticalAlignment = source.VerticalAlignment;

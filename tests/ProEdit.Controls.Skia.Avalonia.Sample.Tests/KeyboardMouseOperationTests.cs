@@ -1,4 +1,4 @@
-﻿using System.Reactive.Linq;
+using System.Reactive.Linq;
 using System.IO;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -15,6 +15,47 @@ namespace ProEdit.Controls.Skia.Avalonia.Sample.Tests;
 // 使用真实按键路由和可控平台服务，覆盖菜单之外的日常操作入口。
 public sealed class KeyboardMouseOperationTests
 {
+    // 通过 Avalonia 窗口发送 Delete，验证真实键盘事件能够清空列选区。
+    [AvaloniaFact]
+    public void DeleteKeyClearsHeaderSelectedColumn()
+    {
+        var model = new SampleEditorViewModel(new Platform());
+        var window = new MainWindow { DataContext = model };
+        try
+        {
+            window.Show();
+            var editor = window.GetVisualDescendants().OfType<ProEditDocumentEditor>().Single();
+            var host = editor.DocumentHost;
+            // 指定本机样本时走实际窗口布局及输入队列，覆盖复杂合并表格。
+            var diagnosticPath = Environment.GetEnvironmentVariable("PROEDIT_DELETE_DOCUMENT");
+            if (!string.IsNullOrEmpty(diagnosticPath))
+            {
+                using var stream = File.OpenRead(diagnosticPath);
+                host.LoadDocument(new ProEdit.OpenXml.DocxImporter().Load(stream));
+                Dispatcher.UIThread.RunJobs();
+            }
+            var table = host.Document.Blocks.OfType<TableBlock>().First();
+            var layout = host.Layout.Tables.First();
+            var x = layout.Bounds.Left + layout.CellSpacing + layout.ColumnWidths[0] / 2;
+            var y = layout.Bounds.Top - 8 / host.Zoom;
+            editor.Focus();
+            host.HandlePointer(new EditorPointerEvent(EditorPointerKind.Down, x, y, EditorPointerButton.Primary, EditorModifiers.None, 1));
+            host.HandlePointer(new EditorPointerEvent(EditorPointerKind.Up, x, y, EditorPointerButton.Primary, EditorModifiers.None, 1));
+            Assert.NotEmpty(host.EditorSession.SelectedTableCells);
+            var cells = host.EditorSession.SelectedTableCells.ToArray();
+            Assert.Contains(cells, cell => cell.Paragraphs.Any(p => DocumentEditHelpers.GetParagraphText(p).Length > 0));
+            var diagnosticWatch = System.Diagnostics.Stopwatch.StartNew();
+            window.KeyPress(Key.Delete, RawInputModifiers.None, PhysicalKey.Delete, "");
+            System.Console.WriteLine($"窗口 Delete 返回={diagnosticWatch.ElapsedMilliseconds}ms");
+            Dispatcher.UIThread.RunJobs();
+            foreach (var cell in cells)
+            foreach (var paragraph in cell.Paragraphs)
+                Assert.Equal("", DocumentEditHelpers.GetParagraphText(paragraph));
+            System.Console.WriteLine($"窗口处理完队列={diagnosticWatch.ElapsedMilliseconds}ms");
+            Assert.Contains(table, host.Document.Blocks);
+        }
+        finally { window.Close(); }
+    }
     [AvaloniaFact]
     public async Task AsynchronousPasteRestoresFocusForTheNextShortcut()
     {
@@ -43,7 +84,7 @@ public sealed class KeyboardMouseOperationTests
         finally { window.Close(); }
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public void EditorShortcutsCutPasteUndoRedoAndApplyBold()
     {
         var platform = new Platform { Text = "initial" };
@@ -79,7 +120,7 @@ public sealed class KeyboardMouseOperationTests
         finally { window.Close(); }
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public async Task WordNavigationAndDeletionKeepAnchorAndUndoAsOneStep()
     {
         using var host = new ProEditDocumentHost { IsReadOnly = false };
@@ -115,7 +156,7 @@ public sealed class KeyboardMouseOperationTests
         Assert.Equal(new TextPosition(1, 0), host.EditorSession.Caret);
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public void FileShortcutsWorkWhenToolbarTextBoxHasFocus()
     {
         var platform = new Platform();
@@ -145,7 +186,7 @@ public sealed class KeyboardMouseOperationTests
         finally { window.Close(); }
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public async Task MultilinePasteCutUndoAndRedoPreserveParagraphs()
     {
         using var host = new ProEditDocumentHost { IsReadOnly = false };
@@ -173,7 +214,7 @@ public sealed class KeyboardMouseOperationTests
         Assert.Equal(5, host.Document.ParagraphCount);
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public void KeyboardNavigationExtendsSelectionAndSupportsCommandArrows()
     {
         using var host = new ProEditDocumentHost { IsReadOnly = false };
@@ -196,7 +237,7 @@ public sealed class KeyboardMouseOperationTests
         Assert.Equal(6, host.EditorSession.Caret.Offset);
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public void DoubleClickSelectsWordTripleClickSelectsParagraphAndRightClickKeepsIt()
     {
         using var host = new ProEditDocumentHost { IsReadOnly = false };
@@ -216,7 +257,7 @@ public sealed class KeyboardMouseOperationTests
         Assert.Equal(before, host.EditorSession.Selection);
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public void ContextMenuKeepsSelectionAndUsesTheSameClipboardCommand()
     {
         var platform = new Platform();
@@ -241,7 +282,7 @@ public sealed class KeyboardMouseOperationTests
         finally { window.Close(); }
     }
 
-    [AvaloniaFact]
+[AvaloniaFact]
     public async Task CancelledSaveAndFailureKeepDocumentAndResetClearsTarget()
     {
         using var host = new ProEditDocumentHost { IsReadOnly = false };
@@ -291,5 +332,3 @@ public sealed class KeyboardMouseOperationTests
         }
     }
 }
-
-

@@ -1,4 +1,4 @@
-﻿using System.Threading;
+using System.Threading;
 using ProEdit.Documents;
 using ProEdit.Layout;
 using ProEdit.Primitives;
@@ -26,6 +26,8 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
     public IReadOnlyList<TableSelectionRange> TableSelections => _selectionService.TableSelections;
     /// <summary>获取鼠标整格选区中的单元格。</summary>
     public IReadOnlyList<TableCell> SelectedTableCells => _selectionService.SelectedTableCells;
+    /// <summary>当前选区由行头、列头还是单元格产生。</summary>
+    public TableSelectionKind TableSelectionKind => _selectionService.TableSelectionKind;
     public Guid? SelectedFloatingObjectId => _selectionService.SelectedFloatingObjectId;
     public IReadOnlyList<Guid> SelectedFloatingObjectIds => _selectionService.SelectedFloatingObjectIds;
     public IReadOnlyList<int> DirtyPages { get; private set; } = Array.Empty<int>();
@@ -612,6 +614,9 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
     /// <summary>按网格范围选中完整行、列或表格。</summary>
     public void SelectTableRange(TableSelectionRange range) => _selectionService.SelectTableRange(range);
+
+    /// <summary>按交互来源选择网格区域。</summary>
+    public void SelectTableRange(TableSelectionRange range, TableSelectionKind kind) => _selectionService.SelectTableRange(range, kind);
 
     /// <summary>恢复撤销快照中的完整单元格选区。</summary>
     public void RestoreTableSelection(TextRange selection) => _selectionService.RestoreTableSelection(selection);
