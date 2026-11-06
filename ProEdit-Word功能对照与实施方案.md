@@ -20,7 +20,7 @@ DevExpress 参考采用官方 RichEdit 文档的功能分类，并不承诺 WinF
 |---|---|---|---|
 | 文档打开、保存 | `src/ProEdit.OpenXml/DocxImporter.cs`、`DocxExporter.cs`；导出提供路径与流入口，属实现基础 | 验证真实 DOCX 往返；增加诊断和原子保存，失败不覆盖原文件 | P1 |
 | 字体、字号、颜色、段落、列表 | `src/ProEdit.Word.Editor/Editing/EditorHomeCommandMap.cs`、`EditorTextFormattingApplier.cs`、`EditorParagraphApplier.cs` | 验证跨段选区、混合格式状态、空选区后续输入格式、列表编号连续性 | P1 |
-| 样式、格式刷 | `EditorStyleServiceAdapter.cs`、`EditorFormatPainter.cs`，Avalonia `Styles/` 对话框 | 统一样式继承与直接格式优先级；撤销后格式和工具栏同步 | P2 |
+| 样式、格式刷 | `EditorStyleServiceAdapter.cs`、`EditorFormatPainter.cs`，Avalonia `Styles/` 对话框 | 统一样式继承与直接格式优先级；撤销后格式和菜单状态同步 | P2 |
 | 选择、键盘、剪贴板、撤销 | `src/ProEdit.Editing/EditorSelectionService.cs`、`EditorClipboardController.cs`、`EditorCommandHistory.cs`；存在样例操作测试 | 将样例验证迁入/补入正式 Word 路径，覆盖矩形表格粘贴和失败回滚 | P1 |
 | 查找与替换 | `EditorFindReplaceService.cs`、`EditorFindReplaceServiceAdapter.cs`、`WordVbaHostFindTests.cs` | 补正式查找面板到核心闭环；全局替换按一个事务撤销 | P1 |
 | 表格 | `EditorTableCommandMap.cs`、`EditorTableSelectionSnapshotProvider.cs`；样例中存在合并单元格及矩形选区测试 | 合并拆分、插删行列、宽度调整、跨页重复表头、DOCX 往返 | P2 |
@@ -33,7 +33,7 @@ DevExpress 参考采用官方 RichEdit 文档的功能分类，并不承诺 WinF
 | 内容控件 | `ContentControlEditingTests.cs`、`WordEditorContentControlInteractionService.cs` | 按控件类型验证编辑、锁定、占位符及序列化，避免泛化支持声明 | P3 |
 | 邮件合并 | `EditorMailingsCommandMap.cs` 已注册收件人、合并域、预览等命令；`MailMergeSourceManager.cs` | 验证数据映射、空值、记录切换、批量输出与取消；注册不代表全流程完成 | P3 |
 | 拼写、语法、自动更正 | `ProofingServiceTests.cs`、`GrammarProofingTests.cs`、`AutoCorrectServiceTests.cs` | 核实词典和服务依赖、语言覆盖及离线行为；中文能力单独验收 | P4 |
-| Ribbon、标尺、审阅面板 | `ProEdit.Ribbon.Avalonia`；`Editor/Rulers/`、`Review/`、快速访问工具栏相关文件 | 由同一命令状态控制可用性、快捷键和右键菜单 | P1–P3 |
+| 单一文档菜单入口、标尺、审阅面板 | 现有 Ribbon 为历史实现；复用 `Editor/Rulers/`、`Review/` 及共享命令 | 新增独立菜单项，统一菜单与快捷键状态，不使用 Ribbon | P1–P3 |
 | PDF 导出、打印 | 有 `PdfExportDialogViewModel.cs`、`ProEdit.Pdf.*`、`ProEdit.Printing.*` 模块 | 当前端到端行为待核实；确认屏幕、PDF、打印使用一致分页结果 | P2 |
 | 文档比较、合并修订 | `EditorReviewCommandMap.cs` 的 CompareDocuments、Combine 直接调用 ShowNotImplemented | 明确占位；后续实现结构差异及修订生成，不只做纯文本 diff | P4 |
 | 限制编辑 | 同文件 RestrictEditing 直接调用 ShowNotImplemented | 明确占位；核心层统一权限检查，避免仅禁用按钮 | P4 |
@@ -67,10 +67,10 @@ flowchart TD
 - 文档生命周期：打开、保存、另存为、关闭、脏状态、取消和错误诊断。
 - 编辑事务：一个用户操作对应一个撤销单元，事务失败恢复文档与选区。
 - 命令状态：可执行、不可用原因、选中状态和混合格式状态。
-- 文档变化：携带修改范围和版本号，驱动工具栏更新与局部重排。
+- 文档变化：携带修改范围和版本号，驱动菜单状态更新与局部重排。
 - 能力查询：分别标记可导入、可编辑、可导出、可保留、未支持。
 
-操作链路：输入/工具栏 → ReactiveCommand → 现有命令路由 → 权限及上下文检查 → 编辑事务 → 更新模型和历史 → 失效范围 → 排版 → 呈现 → 更新格式状态。对话框通过 Interaction 与平台服务协作，ViewModel 不引用 Avalonia 类型。
+操作链路：输入/菜单项 → ReactiveCommand → 现有命令路由 → 权限及上下文检查 → 编辑事务 → 更新模型和历史 → 失效范围 → 排版 → 呈现 → 更新格式状态。对话框通过 Interaction 与平台服务协作，ViewModel 不引用 Avalonia 类型。
 
 ### 3.2 排版与渲染
 
@@ -90,7 +90,7 @@ flowchart TD
 
 ### 3.4 UI 和跨平台边界
 
-按“文件、开始、插入、布局、引用、审阅、视图”组织基础功能；表格和图片出现上下文页签。暂未支持的功能由能力状态隐藏或禁用，并给出明确原因，避免按钮可点击后才报告占位。
+仅向宿主菜单栏提供一个顶层“文档”菜单项，下设文件、编辑、格式、插入、表格、布局、引用、审阅和视图子菜单。独立应用使用同一菜单项。表格和图片操作按当前选区启用对应子菜单，不创建 Ribbon、上下文页签或快速访问工具栏。暂未支持的功能禁用并说明原因。
 
 使用编译绑定及明确 x:DataType；ViewModel 继承 ReactiveObject，命令采用 ReactiveCommand。对现有 code-behind 先逐文件审计，再按功能迁移，不能因为已有历史实现而继续新增事件式业务逻辑。
 
@@ -109,7 +109,7 @@ flowchart TD
 
 ### P1：完成日常文字编辑闭环
 
-顺序：生命周期和命令状态 → 打开/保存 → 输入及选区 → 格式与剪贴板 → 查找替换 → 撤销重做 → Ribbon 状态同步。
+顺序：生命周期和命令状态 → 打开/保存 → 输入及选区 → 格式与剪贴板 → 查找替换 → 撤销重做 → 菜单状态同步。
 
 验收：打开多页 DOCX，修改跨段文字和格式，复制粘贴，撤销/重做，保存重开后语义一致；保存失败不破坏原文件；正式 Word 应用覆盖操作链路。先修复已有实现，再补缺失能力。
 
@@ -158,7 +158,7 @@ dotnet test tests/ProEdit.Layout.Tests/ProEdit.Layout.Tests.csproj
 dotnet test tests/ProEdit.Word.Avalonia.Headless.Tests/ProEdit.Word.Avalonia.Headless.Tests.csproj
 ```
 
-涉及 Skia 控件、打印或 Ribbon 时再增加对应测试项目。测试失败必须区分基线失败和本次回归，不以历史日志替代当前验证。
+涉及 Skia 控件或打印时再增加对应测试项目；菜单行为纳入正式 Word Headless 测试。测试失败必须区分基线失败和本次回归，不以历史日志替代当前验证。
 
 | 验证层 | 内容 | 输出 |
 |---|---|---|
