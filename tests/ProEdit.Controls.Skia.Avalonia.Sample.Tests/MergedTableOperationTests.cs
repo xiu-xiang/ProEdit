@@ -17,6 +17,42 @@ namespace ProEdit.Controls.Skia.Avalonia.Sample.Tests;
 // 合并范围、行列头选择和结构删除共用实际编辑会话，避免只检查菜单是否存在。
 public sealed class MergedTableOperationTests
 {
+    // 标题与表格同页时，输入后立即检查布局，无需切换选区。
+    [AvaloniaTheory]
+    [InlineData(0, 0)]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    public void TypingInTableAfterKeepWithNextParagraphUpdatesLayout(int row, int column)
+    {
+        using var host = Host();
+        var document = host.Document;
+        var heading = new ParagraphBlock("表格标题");
+        heading.Properties.KeepWithNext = true;
+        document.Blocks.Insert(0, heading);
+        using var stream = new MemoryStream();
+        new DocxExporter().Save(document, stream);
+        stream.Position = 0;
+        host.LoadDocument(new DocxImporter().Load(stream));
+        var cell = Table(host).Rows[row].Cells[column];
+        Caret(host, cell);
+        var paragraphIndex = host.EditorSession.Caret.ParagraphIndex;
+
+        Assert.True(host.HandleTextInput("X".AsSpan(), EditorModifiers.None));
+        Assert.StartsWith("X", cell.Paragraphs[0].Text);
+        Assert.Contains(host.Layout.Tables.SelectMany(table => table.Cells).SelectMany(item => item.Lines),
+            line => line.ParagraphIndex == paragraphIndex && line.Text.StartsWith("X", StringComparison.Ordinal));
+
+        // 保存并重开后，确认输入和合并属性都保留。
+        using var saved = new MemoryStream();
+        new DocxExporter().Save(host.Document, saved);
+        saved.Position = 0;
+        var reopened = Assert.Single(new DocxImporter().Load(saved).Blocks.OfType<TableBlock>());
+        var reopenedCell = reopened.Rows[row].Cells[column];
+        Assert.StartsWith("X", reopenedCell.Paragraphs[0].Text);
+        Assert.Equal(cell.ColumnSpan, reopenedCell.ColumnSpan);
+        Assert.Equal(cell.VerticalMerge, reopenedCell.VerticalMerge);
+    }
+
     // 选中的合并格跨多个网格时，一次插入仍只新增一行或一列。
     [AvaloniaFact]
     public async Task SelectedMergedAreaInsertsOneRowOrColumn()

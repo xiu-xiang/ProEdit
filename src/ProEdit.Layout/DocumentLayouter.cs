@@ -1270,7 +1270,8 @@ public sealed class DocumentLayouter
             }
 
             var nextParagraphIndex = paragraphIndex + 1;
-            if (nextParagraphIndex >= paragraphList.Count)
+            // 与下段同页可能让重排从表格前的段落开始，旧后缀不能覆盖尚未处理的编辑。
+            if (nextParagraphIndex >= paragraphList.Count || nextParagraphIndex <= dirtyParagraphIndex)
             {
                 return false;
             }
