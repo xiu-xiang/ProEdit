@@ -23,6 +23,9 @@ public sealed class SkiaDocumentFontResolver : ISkiaTypefaceFallbackResolver, ID
     private readonly Dictionary<FallbackKey, SKTypeface?> _fallbackCache = new();
     private bool _disposed;
 
+    // 测量缓存只对仍有效的文档字体解析器开放。
+    internal bool IsDisposed => _disposed;
+
     public SkiaDocumentFontResolver(DocumentFonts fonts)
     {
         _fonts = fonts ?? throw new ArgumentNullException(nameof(fonts));

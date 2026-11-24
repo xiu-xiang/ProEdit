@@ -10,6 +10,7 @@ using Avalonia.VisualTree;
 using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.OpenXml;
+using ProEdit.Rendering.Skia;
 using Xunit;
 
 namespace ProEdit.Controls.Skia.Avalonia.Sample.Tests;
@@ -17,6 +18,76 @@ namespace ProEdit.Controls.Skia.Avalonia.Sample.Tests;
 // 合并范围、行列头选择和结构删除共用实际编辑会话，避免只检查菜单是否存在。
 public sealed class MergedTableOperationTests
 {
+    [AvaloniaFact]
+    public void TextMeasurementCacheTracksChangesToFontStyleAndShaping()
+    {
+        const string text = "AV 表格";
+        using var host = new ProEditDocumentHost();
+        var measurer = host.TextMeasurer;
+        var style = new TextStyle { FontFamily = "Segoe UI", FontSize = 18f };
+        var initial = measurer.MeasureText(text, style);
+        Assert.Equal(initial, measurer.MeasureText(text.AsSpan(), style));
+
+        // 复用同一个可变样式，避免缓存误用字号或字距设置变更前的测量结果。
+        style.FontSize *= 2;
+        var resized = measurer.MeasureText(text, style);
+        Assert.True(resized.Height > initial.Height);
+        style.HorizontalScale = 1.5f;
+        Assert.True(measurer.MeasureText(text, style).Width > resized.Width);
+        style.Kerning = 100f;
+        var uncached = new SkiaTextMeasurer { TypefaceResolver = measurer.TypefaceResolver };
+        Assert.Equal(uncached.MeasureText(text, style), measurer.MeasureText(text, style));
+
+        // 字形引擎切换后，缓存测量应与同一字体配置下的首次测量一致。
+        measurer.UseHarfBuzz = false;
+        uncached.UseHarfBuzz = false;
+        style.Kerning = null;
+        Assert.Equal(uncached.MeasureText(text, style), measurer.MeasureText(text, style));
+
+        // 字体解析器释放后，即使此前缓存过该文本也会报告释放错误。
+        using var resolver = new SkiaDocumentFontResolver(host.Document.Fonts);
+        measurer.TypefaceResolver = resolver;
+        measurer.MeasureText(text, style);
+        resolver.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => measurer.MeasureText(text, style));
+    }
+
+    // 标题与表格同页时，输入后立即检查布局，无需切换选区。
+    [AvaloniaTheory]
+    [InlineData(0, 0)]
+    [InlineData(0, 1)]
+    [InlineData(1, 0)]
+    public void TypingInTableAfterKeepWithNextParagraphUpdatesLayout(int row, int column)
+    {
+        using var host = Host();
+        var document = host.Document;
+        var heading = new ParagraphBlock("表格标题");
+        heading.Properties.KeepWithNext = true;
+        document.Blocks.Insert(0, heading);
+        using var stream = new MemoryStream();
+        new DocxExporter().Save(document, stream);
+        stream.Position = 0;
+        host.LoadDocument(new DocxImporter().Load(stream));
+        var cell = Table(host).Rows[row].Cells[column];
+        Caret(host, cell);
+        var paragraphIndex = host.EditorSession.Caret.ParagraphIndex;
+
+        Assert.True(host.HandleTextInput("X".AsSpan(), EditorModifiers.None));
+        Assert.StartsWith("X", cell.Paragraphs[0].Text);
+        Assert.Contains(host.Layout.Tables.SelectMany(table => table.Cells).SelectMany(item => item.Lines),
+            line => line.ParagraphIndex == paragraphIndex && line.Text.StartsWith("X", StringComparison.Ordinal));
+
+        // 保存并重开后，确认输入和合并属性都保留。
+        using var saved = new MemoryStream();
+        new DocxExporter().Save(host.Document, saved);
+        saved.Position = 0;
+        var reopened = Assert.Single(new DocxImporter().Load(saved).Blocks.OfType<TableBlock>());
+        var reopenedCell = reopened.Rows[row].Cells[column];
+        Assert.StartsWith("X", reopenedCell.Paragraphs[0].Text);
+        Assert.Equal(cell.ColumnSpan, reopenedCell.ColumnSpan);
+        Assert.Equal(cell.VerticalMerge, reopenedCell.VerticalMerge);
+    }
+
     // 选中的合并格跨多个网格时，一次插入仍只新增一行或一列。
     [AvaloniaFact]
     public async Task SelectedMergedAreaInsertsOneRowOrColumn()

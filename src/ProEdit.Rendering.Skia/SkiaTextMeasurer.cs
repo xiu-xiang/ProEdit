@@ -10,7 +10,30 @@ public sealed class SkiaTextMeasurer : ITextMeasurerAdvancedSpan
 {
     private bool _useHarfBuzz = true;
     private readonly HashSet<SKTypeface> _failedTypefaces = new();
-    public ISkiaTypefaceResolver? TypefaceResolver { get; set; }
+    private readonly Dictionary<MeasurementKey, TextMetrics> _measurements = new();
+    private ISkiaTypefaceResolver? _typefaceResolver;
+
+    public ISkiaTypefaceResolver? TypefaceResolver
+    {
+        get => _typefaceResolver;
+        set
+        {
+            // 切换文档字体解析器时，旧字体的测量结果和失败记录都失效。
+            _typefaceResolver = value;
+            _measurements.Clear();
+            _failedTypefaces.Clear();
+        }
+    }
+
+    private const int MeasurementCacheCapacity = 4096;
+    private const int MaximumCachedTextLength = 64;
+
+    private readonly record struct MeasurementKey(
+        string Text, string Family, float Size, DocFontWeight Weight, DocFontStyle Style,
+        float Scale, bool Kerning, string? Language, DocTextDirection? Direction,
+        string? EastAsiaLanguage, string? BidiLanguage,
+        string? AsciiFamily, string? HighAnsiFamily, string? EastAsiaFamily,
+        string? ComplexFamily, float? ComplexSize);
     private static readonly TextShapeInfo EmptyShapeInfo = new TextShapeInfo(0, Array.Empty<int>(), Array.Empty<float>());
     private const int FontSizeScale = 512;
     private const int MaxFeatureCount = 40;
@@ -41,6 +64,7 @@ public sealed class SkiaTextMeasurer : ITextMeasurerAdvancedSpan
             }
 
             _useHarfBuzz = value;
+            _measurements.Clear();
             if (value)
             {
                 _failedTypefaces.Clear();
@@ -58,6 +82,42 @@ public sealed class SkiaTextMeasurer : ITextMeasurerAdvancedSpan
     {
         ArgumentNullException.ThrowIfNull(style);
 
+        // 键入会重新测量表格中大量未改变的短文本，按字体和字形设置复用测量结果。
+        if (text.Length > MaximumCachedTextLength || HasOpenTypeFeatures(style)
+            || TypefaceResolver is not SkiaDocumentFontResolver { IsDisposed: false })
+        {
+            return MeasureTextCore(text, style);
+        }
+
+        var key = new MeasurementKey(text.ToString(), style.FontFamily, style.FontSize,
+            style.FontWeight, style.FontStyle, style.HorizontalScale, ShouldApplyKerning(style),
+            style.Language, style.TextDirection, style.LanguageEastAsia, style.LanguageBidi,
+            style.FontFamilyAscii, style.FontFamilyHighAnsi, style.FontFamilyEastAsia,
+            style.FontFamilyComplexScript, style.FontSizeComplexScript);
+        if (_measurements.TryGetValue(key, out var metrics))
+        {
+            return metrics;
+        }
+
+        var failedTypefaceCount = _failedTypefaces.Count;
+        metrics = MeasureTextCore(text, style);
+        // 如果本次测量中途退回备用算法，下次需按新的字体状态重新测量。
+        if (_failedTypefaces.Count != failedTypefaceCount)
+        {
+            return metrics;
+        }
+
+        if (_measurements.Count >= MeasurementCacheCapacity)
+        {
+            _measurements.Clear();
+        }
+
+        _measurements[key] = metrics;
+        return metrics;
+    }
+
+    private TextMetrics MeasureTextCore(ReadOnlySpan<char> text, TextStyle style)
+    {
         using var paint = CreatePaint(style, TypefaceResolver);
         var fallbackResolver = TypefaceResolver as ISkiaTypefaceFallbackResolver;
         var baseTypeface = paint.Typeface ?? SKTypeface.Default;
@@ -1228,7 +1288,10 @@ public sealed class SkiaTextMeasurer : ITextMeasurerAdvancedSpan
 
     private void MarkShaperFailed(SKTypeface typeface)
     {
-        _failedTypefaces.Add(typeface);
+        if (_failedTypefaces.Add(typeface))
+        {
+            _measurements.Clear();
+        }
     }
 
     internal static SKPaint CreatePaint(TextStyle style, ISkiaTypefaceResolver? typefaceResolver = null)
