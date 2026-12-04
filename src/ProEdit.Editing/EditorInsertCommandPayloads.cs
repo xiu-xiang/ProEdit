@@ -1,4 +1,4 @@
-﻿using ProEdit.Documents;
+﻿﻿﻿using ProEdit.Documents;
 
 namespace ProEdit.Editing;
 
@@ -26,7 +26,13 @@ public readonly record struct EditorBookmarkInsertRequest(string Name);
 
 public readonly record struct EditorPageNumberInsertRequest(bool InFooter, bool IncludeTotalPages);
 
-public readonly record struct EditorHeaderFooterUpdateRequest(IReadOnlyList<Block> Blocks, Document? SourceDocument = null, HeaderFooter? Target = null);
+public readonly record struct EditorHeaderFooterUpdateRequest(
+    IReadOnlyList<Block> Blocks,
+    Document? SourceDocument = null,
+    HeaderFooter? Target = null,
+    int? TargetSectionIndex = null,
+    HeaderFooterVariant Variant = HeaderFooterVariant.Default,
+    bool IsFooter = false);
 
 public readonly record struct EditorChartInsertRequest(
     ChartType Type,

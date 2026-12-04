@@ -109,7 +109,14 @@ public sealed class EditorHomeCommandMap
             var tableSelectionProvider = services.TryGet<ITableSelectionSnapshotProvider>(out var provider)
                 ? provider
                 : null;
-            _clipboardController = new EditorClipboardController(_session, clipboardService, tableSelectionProvider);
+            var documentState = services.TryGet<IEditorDocumentState>(out var state)
+                ? state
+                : null;
+            _clipboardController = new EditorClipboardController(
+                _session,
+                clipboardService,
+                tableSelectionProvider,
+                documentState);
         }
         _formatPainter = formatPainter;
     }
@@ -133,6 +140,35 @@ public sealed class EditorHomeCommandMap
         _router.RegisterAction(EditorHomeCommandIds.Clipboard.PasteMatchDestination, (_, __) => PasteClipboardMatchDestination(), (context, _) => CanPaste(context));
         _router.RegisterAction(EditorHomeCommandIds.Clipboard.PasteTextOnly, (_, __) => PasteClipboardTextOnly(), (context, _) => CanPaste(context));
         _router.RegisterAction(EditorHomeCommandIds.Clipboard.PasteMarkdown, (_, __) => PasteMarkdownFromClipboard(), (context, _) => CanPaste(context));
+
+        // 平台剪贴板命令走异步准备，写入/读取完成后再按历史规则执行编辑命令。
+        if (_router is IEditorAsyncCommandRouter asyncRouter && _clipboardController is { } asyncClipboard)
+        {
+            asyncRouter.RegisterAsyncAction(
+                EditorHomeCommandIds.Clipboard.Copy,
+                (_, token) => CopySelectionAsync(asyncClipboard, token),
+                (context, _) => CanCopy(context));
+            asyncRouter.RegisterAsyncAction(
+                EditorHomeCommandIds.Clipboard.Cut,
+                (_, token) => CutSelectionAsync(asyncClipboard, token),
+                (context, _) => CanCut(context));
+            asyncRouter.RegisterAsyncAction(
+                EditorHomeCommandIds.Clipboard.Paste,
+                (_, token) => PasteAsync(asyncClipboard, ClipboardPasteMode.KeepSource, token),
+                (context, _) => CanPaste(context));
+            asyncRouter.RegisterAsyncAction(
+                EditorHomeCommandIds.Clipboard.PasteKeepSource,
+                (_, token) => PasteAsync(asyncClipboard, ClipboardPasteMode.KeepSource, token),
+                (context, _) => CanPaste(context));
+            asyncRouter.RegisterAsyncAction(
+                EditorHomeCommandIds.Clipboard.PasteMatchDestination,
+                (_, token) => PasteAsync(asyncClipboard, ClipboardPasteMode.MatchDestination, token),
+                (context, _) => CanPaste(context));
+            asyncRouter.RegisterAsyncAction(
+                EditorHomeCommandIds.Clipboard.PasteTextOnly,
+                (_, token) => PasteAsync(asyncClipboard, ClipboardPasteMode.TextOnly, token),
+                (context, _) => CanPaste(context));
+        }
         _router.RegisterAction(EditorHomeCommandIds.Clipboard.FormatPainterToggle, (_, __) => ToggleFormatPainter(), (context, _) => HasParagraphs(context), isUndoable: false);
     }
 
@@ -185,6 +221,8 @@ public sealed class EditorHomeCommandMap
         _router.RegisterAction(EditorHomeCommandIds.Paragraph.ListBullets, (_, __) => ToggleList(ListKind.Bullet, multilevel: false), (context, _) => HasParagraphs(context));
         _router.RegisterAction(EditorHomeCommandIds.Paragraph.ListNumbering, (_, __) => ToggleList(ListKind.Numbered, multilevel: false), (context, _) => HasParagraphs(context));
         _router.RegisterAction(EditorHomeCommandIds.Paragraph.ListMultilevel, (_, __) => ToggleList(ListKind.Numbered, multilevel: true), (context, _) => HasParagraphs(context));
+        _router.RegisterAction(EditorHomeCommandIds.Paragraph.ListContinueNumbering, (_, __) => ContinueNumbering(), (context, _) => HasNumberedListParagraphs(context));
+        _router.RegisterAction(EditorHomeCommandIds.Paragraph.ListRestartNumbering, (_, payload) => RestartNumbering(TryGetInt(payload) ?? 1), (context, _) => HasNumberedListParagraphs(context));
 
         _router.RegisterAction(EditorHomeCommandIds.Paragraph.LineSpacingSet, (_, payload) => SetLineSpacing(payload), (context, _) => HasParagraphs(context));
         _router.RegisterAction(EditorHomeCommandIds.Paragraph.LineSpacingOptions, (_, payload) => SetParagraphSpacingOptions(payload), (context, _) => HasParagraphs(context));
@@ -340,6 +378,29 @@ public sealed class EditorHomeCommandMap
     private void CutSelection()
     {
         _clipboardController?.CutSelection();
+    }
+
+    private async ValueTask<EditorAsyncCommandResult> CopySelectionAsync(
+        EditorClipboardController controller,
+        CancellationToken token)
+    {
+        var succeeded = await controller.CopySelectionAsync(token).ConfigureAwait(true);
+        return new EditorAsyncCommandResult(succeeded, null);
+    }
+
+    private ValueTask<EditorAsyncCommandResult> CutSelectionAsync(
+        EditorClipboardController controller,
+        CancellationToken token)
+    {
+        return controller.PrepareCutAsync(token);
+    }
+
+    private ValueTask<EditorAsyncCommandResult> PasteAsync(
+        EditorClipboardController controller,
+        ClipboardPasteMode mode,
+        CancellationToken token)
+    {
+        return controller.PreparePasteAsync(mode, token);
     }
 
     private void PasteClipboardKeepSource()
@@ -1341,6 +1402,148 @@ public sealed class EditorHomeCommandMap
             var level = existing?.Kind == targetKind ? existing.Level : 0;
             paragraph.ListInfo = new ListInfo(targetKind, level, targetListId);
         });
+    }
+
+    /// <summary>继续编号：把选中列表段落接到上方最近的编号实例。</summary>
+    private void ContinueNumbering()
+    {
+        var (start, end) = GetSelectionParagraphRange();
+        if (end < start)
+        {
+            return;
+        }
+
+        int? targetListId = null;
+        for (var i = start - 1; i >= 0; i--)
+        {
+            var info = _session.Document.GetParagraph(i).ListInfo;
+            if (info is { Kind: ListKind.Numbered, ListId: { } listId })
+            {
+                targetListId = listId;
+                break;
+            }
+        }
+
+        if (targetListId is null)
+        {
+            return;
+        }
+
+        EnsureListDefinitionId(ListKind.Numbered, targetListId, MaxListLevel, multilevel: false);
+        _paragraphFormatting.Apply(paragraph =>
+        {
+            if (paragraph.ListInfo is not { Kind: ListKind.Numbered } info)
+            {
+                return;
+            }
+
+            var clone = CloneListInfo(info, info.Level, targetListId);
+            // 继续原有序列，不重新开始编号。
+            clone.StartAt = null;
+            paragraph.ListInfo = clone;
+        });
+    }
+
+    /// <summary>重新开始编号：为选中列表段落创建新的编号实例并指定起始值。</summary>
+    private void RestartNumbering(int startNumber)
+    {
+        var (start, end) = GetSelectionParagraphRange();
+        if (end < start)
+        {
+            return;
+        }
+
+        ListInfo? sourceInfo = null;
+        for (var i = start; i <= end; i++)
+        {
+            var info = _session.Document.GetParagraph(i).ListInfo;
+            if (info is { Kind: ListKind.Numbered })
+            {
+                sourceInfo = info;
+                break;
+            }
+        }
+
+        if (sourceInfo is null)
+        {
+            return;
+        }
+
+        var newListId = AllocateListId();
+        if (sourceInfo.ListId.HasValue
+            && _session.Document.ListDefinitions.TryGetValue(sourceInfo.ListId.Value, out var sourceDefinition))
+        {
+            _session.Document.ListDefinitions[newListId] = CloneDefinitionWithId(sourceDefinition, newListId);
+        }
+
+        EnsureListDefinitionId(ListKind.Numbered, newListId, MaxListLevel, multilevel: false);
+        var startAt = Math.Max(1, startNumber);
+        _paragraphFormatting.Apply(paragraph =>
+        {
+            if (paragraph.ListInfo is not { Kind: ListKind.Numbered } info)
+            {
+                return;
+            }
+
+            var clone = CloneListInfo(info, info.Level, newListId);
+            clone.StartAt = startAt;
+            paragraph.ListInfo = clone;
+        });
+    }
+
+    private (int Start, int End) GetSelectionParagraphRange()
+    {
+        var count = _session.Document.ParagraphCount;
+        if (count == 0)
+        {
+            return (0, -1);
+        }
+
+        var selection = _session.Selection.Normalize();
+        var start = Math.Clamp(selection.Start.ParagraphIndex, 0, count - 1);
+        var end = Math.Clamp(selection.End.ParagraphIndex, 0, count - 1);
+        return start <= end ? (start, end) : (end, start);
+    }
+
+    private bool HasNumberedListParagraphs(RibbonContextSnapshot? context)
+    {
+        if (!HasParagraphs(context))
+        {
+            return false;
+        }
+
+        var (start, end) = GetSelectionParagraphRange();
+        for (var i = start; i <= end; i++)
+        {
+            if (_session.Document.GetParagraph(i).ListInfo?.Kind == ListKind.Numbered)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static ListDefinition CloneDefinitionWithId(ListDefinition source, int listId)
+    {
+        var clone = new ListDefinition(listId);
+        foreach (var pair in source.Levels)
+        {
+            clone.Levels[pair.Key] = pair.Value.Clone();
+        }
+
+        return clone;
+    }
+
+    private static int? TryGetInt(object? payload)
+    {
+        return payload switch
+        {
+            int value => value,
+            long value => (int)value,
+            string text when int.TryParse(text, out var parsed) => parsed,
+            _ => null
+        };
     }
 
     private bool TryAdjustListLevel(float delta)

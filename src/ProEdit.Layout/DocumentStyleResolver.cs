@@ -10,6 +10,13 @@ public sealed class DocumentStyleResolver
     private readonly Dictionary<string, TextStyleProperties> _paragraphRunPropertiesCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TextStyleProperties> _characterPropertiesCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TableStyleDefinition> _tableStyleCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<StyleInheritanceIssue> _inheritanceIssues = new();
+    private readonly HashSet<string> _reportedInheritanceIssues = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>解析过程中检测到的样式继承环；解析会截断环但不会静默丢弃诊断。</summary>
+    public IReadOnlyList<StyleInheritanceIssue> InheritanceIssues => _inheritanceIssues;
+
+    public sealed record StyleInheritanceIssue(string Scope, string StyleId, string? BasedOnId);
 
     public DocumentStyleResolver(Document document)
     {
@@ -379,6 +386,11 @@ public sealed class DocumentStyleResolver
             current = style.BasedOnId;
         }
 
+        if (!string.IsNullOrWhiteSpace(current) && visited.Contains(current))
+        {
+            RecordInheritanceIssue("Paragraph", current);
+        }
+
         while (stack.Count > 0)
         {
             yield return stack.Pop();
@@ -397,6 +409,11 @@ public sealed class DocumentStyleResolver
         {
             stack.Push(style);
             current = style.BasedOnId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(current) && visited.Contains(current))
+        {
+            RecordInheritanceIssue("Character", current);
         }
 
         while (stack.Count > 0)
@@ -419,10 +436,32 @@ public sealed class DocumentStyleResolver
             current = style.BasedOnId;
         }
 
+        if (!string.IsNullOrWhiteSpace(current) && visited.Contains(current))
+        {
+            RecordInheritanceIssue("Table", current);
+        }
+
         while (stack.Count > 0)
         {
             yield return stack.Pop();
         }
+    }
+
+    private void RecordInheritanceIssue(string scope, string styleId)
+    {
+        if (!_reportedInheritanceIssues.Add(scope + "|" + styleId))
+        {
+            return;
+        }
+
+        var basedOnId = scope switch
+        {
+            "Paragraph" when _document.Styles.ParagraphStyles.TryGetValue(styleId, out var paragraph) => paragraph.BasedOnId,
+            "Character" when _document.Styles.CharacterStyles.TryGetValue(styleId, out var character) => character.BasedOnId,
+            "Table" when _document.Styles.TableStyles.TryGetValue(styleId, out var table) => table.BasedOnId,
+            _ => null
+        };
+        _inheritanceIssues.Add(new StyleInheritanceIssue(scope, styleId, basedOnId));
     }
 
     private static void ApplyParagraphStyleProperties(ParagraphProperties target, ParagraphStyleProperties source)

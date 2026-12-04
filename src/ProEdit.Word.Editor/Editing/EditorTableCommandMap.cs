@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+﻿﻿﻿using System.Buffers;
 using System.Linq;
 using ProEdit.Documents;
 using ProEdit.Editing;
@@ -143,9 +143,54 @@ public sealed class EditorTableCommandMap
         return selections[0];
     }
 
+    /// <summary>
+    /// 行/列结构操作的范围：单个（含纵向合并）单元格以光标所在行和该格横向跨度为准，
+    /// 避免整块合并区域被当成“全部行/列已选中”而误删整表或插到合并区外。
+    /// </summary>
+    private bool TryGetStructuralRange(out TableSelectionRange range)
+    {
+        range = default;
+        if (!TryGetTableContext(out var context))
+        {
+            return TryGetSelectionRange(out range);
+        }
+
+        var table = context.Table;
+        if (table.Rows.Count == 0)
+        {
+            return false;
+        }
+
+        var rowIndex = Math.Clamp(context.RowIndex, 0, table.Rows.Count - 1);
+        var row = table.Rows[rowIndex];
+        if (row.Cells.Count == 0)
+        {
+            return false;
+        }
+
+        var cellIndex = Math.Clamp(context.ColumnIndex, 0, row.Cells.Count - 1);
+        // 段落位置中的列号是 Cells 下标，需要经共享网格映射得到实际列跨度。
+        var geometry = new TableSelectionGeometry(table);
+        var area = geometry.GetCellRange(row.Cells[cellIndex]);
+
+        // 所选单元格全部属于同一合并区域时（单个合并格被整体选中），
+        // 行列结构操作仍以光标所在行为准，不能把合并跨度当成多行/多列选择。
+        var selected = _session.SelectedTableCells;
+        foreach (var cell in selected)
+        {
+            if (geometry.GetCellRange(cell) != area)
+            {
+                return TryGetSelectionRange(out range);
+            }
+        }
+
+        range = new TableSelectionRange(table, rowIndex, rowIndex, area.ColumnStart, area.ColumnEnd);
+        return true;
+    }
+
     private void InsertRow(bool insertAbove)
     {
-        if (!TryGetSelectionRange(out var range))
+        if (!TryGetStructuralRange(out var range))
         {
             return;
         }
@@ -178,7 +223,7 @@ public sealed class EditorTableCommandMap
 
     private void InsertColumn(bool insertLeft)
     {
-        if (!TryGetSelectionRange(out var range))
+        if (!TryGetStructuralRange(out var range))
         {
             return;
         }
@@ -214,9 +259,11 @@ public sealed class EditorTableCommandMap
 
     private void DeleteRow()
     {
-        if (!TryGetSelectionRange(out var range)) return;
+        if (!TryGetStructuralRange(out var range)) return;
         var table = range.Table;
         if (range.RowStart == 0 && range.RowEnd >= table.Rows.Count - 1) { RemoveTable(table); return; }
+        // 删除纵向合并起始行前，先把锚格内容迁移到首个存活的延续行，避免丢文本。
+        MigrateVerticalMergeContentBeforeDelete(table, range.RowStart, range.RowEnd);
         for (var row = Math.Min(range.RowEnd, table.Rows.Count - 1); row >= range.RowStart; row--) table.Rows.RemoveAt(row);
         NormalizeVerticalMerges(table);
         RestoreCaretAfterStructureChange(table, range.RowStart);
@@ -224,7 +271,7 @@ public sealed class EditorTableCommandMap
 
     private void DeleteColumn()
     {
-        if (!TryGetSelectionRange(out var range)) return;
+        if (!TryGetStructuralRange(out var range)) return;
         var table = range.Table;
         if (range.ColumnStart == 0 && range.ColumnEnd >= GetColumnCount(table) - 1) { RemoveTable(table); return; }
         for (var column = range.ColumnEnd; column >= range.ColumnStart; column--) RemoveColumnAt(table, column);
@@ -453,6 +500,7 @@ public sealed class EditorTableCommandMap
 
         var mergeWidth = range.ColumnEnd - range.ColumnStart + 1;
         var mergeHeight = range.RowEnd - range.RowStart + 1;
+        TableCell? mergedOriginCell = null;
         for (var rowIndex = range.RowStart; rowIndex <= range.RowEnd; rowIndex++)
         {
             var row = range.Table.Rows[rowIndex];
@@ -464,9 +512,22 @@ public sealed class EditorTableCommandMap
 
             if (mergeHeight > 1)
             {
-                originCell.VerticalMerge = rowIndex == range.RowStart
-                    ? TableCellVerticalMerge.Restart
-                    : TableCellVerticalMerge.Continue;
+                if (rowIndex == range.RowStart)
+                {
+                    mergedOriginCell = originCell;
+                    originCell.VerticalMerge = TableCellVerticalMerge.Restart;
+                }
+                else
+                {
+                    // 纵向合并按行优先保留内容：后续行内容并入起始格，延续格只留空段落。
+                    if (mergedOriginCell is not null && !ReferenceEquals(mergedOriginCell, originCell))
+                    {
+                        AppendCellContent(mergedOriginCell, originCell);
+                        ClearCellContent(originCell);
+                    }
+
+                    originCell.VerticalMerge = TableCellVerticalMerge.Continue;
+                }
             }
             else
             {
@@ -1136,6 +1197,85 @@ public sealed class EditorTableCommandMap
         }
 
         target.Paragraphs.AddRange(source.Paragraphs);
+    }
+
+    /// <summary>删除纵向合并起始行前，把锚格内容迁移到首个存活的延续行。</summary>
+    private static void MigrateVerticalMergeContentBeforeDelete(TableBlock table, int rowStart, int rowEnd)
+    {
+        var lastRemoved = Math.Min(rowEnd, table.Rows.Count - 1);
+        var firstSurvivor = lastRemoved + 1;
+        if (lastRemoved < 0 || firstSurvivor >= table.Rows.Count)
+        {
+            return;
+        }
+
+        for (var rowIndex = Math.Max(0, rowStart); rowIndex <= lastRemoved; rowIndex++)
+        {
+            foreach (var placement in GetRowPlacements(table.Rows[rowIndex]))
+            {
+                if (placement.Cell.VerticalMerge != TableCellVerticalMerge.Restart)
+                {
+                    continue;
+                }
+
+                if (!TryGetCellAtColumn(table.Rows[firstSurvivor], placement.Start, out var target, out _, out var targetStart))
+                {
+                    continue;
+                }
+
+                if (targetStart != placement.Start
+                    || target.ColumnSpan != placement.Span
+                    || target.VerticalMerge != TableCellVerticalMerge.Continue)
+                {
+                    continue;
+                }
+
+                PrependCellContent(target, placement.Cell);
+                target.VerticalMerge = TableCellVerticalMerge.Restart;
+            }
+        }
+    }
+
+    private static void PrependCellContent(TableCell target, TableCell source)
+    {
+        if (source.Paragraphs.Count == 0)
+        {
+            return;
+        }
+
+        if (IsCellContentEmpty(target))
+        {
+            target.Paragraphs.Clear();
+            target.Paragraphs.AddRange(source.Paragraphs);
+            return;
+        }
+
+        var existing = target.Paragraphs.ToArray();
+        target.Paragraphs.Clear();
+        target.Paragraphs.AddRange(source.Paragraphs);
+        target.Paragraphs.Add(new ParagraphBlock());
+        target.Paragraphs.AddRange(existing);
+    }
+
+    private static void ClearCellContent(TableCell cell)
+    {
+        cell.Paragraphs.Clear();
+        cell.Paragraphs.Add(new ParagraphBlock());
+    }
+
+    private static bool IsCellContentEmpty(TableCell cell)
+    {
+        if (cell.Paragraphs.Count == 0)
+        {
+            return true;
+        }
+
+        if (cell.Paragraphs.Count > 1)
+        {
+            return false;
+        }
+
+        return DocumentEditHelpers.GetParagraphText(cell.Paragraphs[0]).Length == 0;
     }
 
     private static void ClearVerticalMerge(TableBlock table, int rowIndex, int columnStart, int columnSpan)

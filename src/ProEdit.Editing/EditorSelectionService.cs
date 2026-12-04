@@ -1,4 +1,4 @@
-﻿using ProEdit.Documents;
+﻿﻿﻿using ProEdit.Documents;
 using ProEdit.Layout;
 using ProEdit.Primitives;
 
@@ -64,7 +64,11 @@ public sealed class EditorSelectionService
         var layout = _layoutService.Layout;
         if (Caret.Offset > 0)
         {
-            SetCaret(new TextPosition(Caret.ParagraphIndex, Caret.Offset - 1), mode);
+            var paragraph = GetParagraphAt(layout, Caret.ParagraphIndex);
+            var offset = GraphemeNavigator.PreviousBoundary(
+                DocumentEditHelpers.GetParagraphText(paragraph),
+                Caret.Offset);
+            SetCaret(new TextPosition(Caret.ParagraphIndex, offset), mode);
             return;
         }
 
@@ -93,7 +97,10 @@ public sealed class EditorSelectionService
         var paragraph = GetParagraphAt(layout, Caret.ParagraphIndex);
         if (Caret.Offset < DocumentEditHelpers.GetParagraphLength(paragraph))
         {
-            SetCaret(new TextPosition(Caret.ParagraphIndex, Caret.Offset + 1), mode);
+            var offset = GraphemeNavigator.NextBoundary(
+                DocumentEditHelpers.GetParagraphText(paragraph),
+                Caret.Offset);
+            SetCaret(new TextPosition(Caret.ParagraphIndex, offset), mode);
             return;
         }
 
@@ -383,9 +390,12 @@ public sealed class EditorSelectionService
         var nextIndex = stopIndex + direction;
         if (nextIndex >= 0 && nextIndex < stops.Count)
         {
-            var targetOffset = stops[nextIndex].Offset;
-            SetCaret(new TextPosition(line.ParagraphIndex, targetOffset), mode);
-            return true;
+            var targetOffset = AlignMoveTarget(line.ParagraphIndex, stops[nextIndex].Offset, direction);
+            if (targetOffset != currentOffset)
+            {
+                SetCaret(new TextPosition(line.ParagraphIndex, targetOffset), mode);
+                return true;
+            }
         }
 
         return TryMoveCaretToAdjacentLine(layout, lineIndex, direction, currentOffset, mode);
@@ -420,7 +430,9 @@ public sealed class EditorSelectionService
                     continue;
                 }
 
-                SetCaret(new TextPosition(targetLine.ParagraphIndex, stops[i].Offset), mode);
+                SetCaret(new TextPosition(
+                    targetLine.ParagraphIndex,
+                    AlignMoveTarget(targetLine.ParagraphIndex, stops[i].Offset, direction)), mode);
                 return true;
             }
         }
@@ -433,7 +445,9 @@ public sealed class EditorSelectionService
                     continue;
                 }
 
-                SetCaret(new TextPosition(targetLine.ParagraphIndex, stops[i].Offset), mode);
+                SetCaret(new TextPosition(
+                    targetLine.ParagraphIndex,
+                    AlignMoveTarget(targetLine.ParagraphIndex, stops[i].Offset, direction)), mode);
                 return true;
             }
         }
@@ -480,7 +494,51 @@ public sealed class EditorSelectionService
         }
 
         var offset = GetOffsetFromLine(line, x, y);
+        // 命中位置可能落在代理对或组合序列内部，吸附到最近字素边界。
+        offset = AlignOffsetToBoundary(GetParagraphAt(layout, line.ParagraphIndex), offset);
         SetCaret(new TextPosition(line.ParagraphIndex, offset), mode);
+    }
+
+    /// <summary>把水平移动目标吸附到字素边界；已是边界时保持不变。</summary>
+    private int AlignMoveTarget(int paragraphIndex, int offset, int direction)
+    {
+        var paragraph = GetParagraphAt(_layoutService.Layout, paragraphIndex);
+        var text = DocumentEditHelpers.GetParagraphText(paragraph);
+        var span = text.AsSpan();
+        var clamped = Math.Clamp(offset, 0, span.Length);
+        if (clamped <= 0 || clamped >= span.Length)
+        {
+            return clamped;
+        }
+
+        var previous = GraphemeNavigator.PreviousBoundary(span, clamped);
+        if (GraphemeNavigator.NextBoundary(span, previous) == clamped)
+        {
+            return clamped;
+        }
+
+        return direction < 0 ? previous : GraphemeNavigator.NextBoundary(span, clamped);
+    }
+
+    /// <summary>把任意偏移吸附到最近的完整字素边界。</summary>
+    private static int AlignOffsetToBoundary(ParagraphBlock paragraph, int offset)
+    {
+        var text = DocumentEditHelpers.GetParagraphText(paragraph);
+        var span = text.AsSpan();
+        var clamped = Math.Clamp(offset, 0, span.Length);
+        if (clamped <= 0 || clamped >= span.Length)
+        {
+            return clamped;
+        }
+
+        var previous = GraphemeNavigator.PreviousBoundary(span, clamped);
+        if (GraphemeNavigator.NextBoundary(span, previous) == clamped)
+        {
+            return clamped;
+        }
+
+        var next = GraphemeNavigator.NextBoundary(span, clamped);
+        return clamped - previous <= next - clamped ? previous : next;
     }
 
     public bool TrySelectWordFromPoint(float x, float y, SelectionUpdateMode mode)

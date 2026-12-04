@@ -305,3 +305,18 @@ public interface IEditorCommandRouter
     bool CanExecute(string commandId, object? payload = null, RibbonContextSnapshot? context = null);
     ValueTask<bool> ExecuteAsync(string commandId, object? payload = null, RibbonContextSnapshot? context = null, bool recordHistory = true);
 }
+
+/// <summary>异步命令准备结果：Succeeded 表示准备完成，FollowUp 为需要入历史执行的命令。</summary>
+public readonly record struct EditorAsyncCommandResult(bool Succeeded, IEditorCommand? FollowUp);
+
+/// <summary>
+/// 需要等待平台异步操作（如剪贴板）的命令注册入口。
+/// 准备阶段完成后，返回的命令在编辑线程按同一历史规则执行。
+/// </summary>
+public interface IEditorAsyncCommandRouter
+{
+    void RegisterAsyncAction(
+        string commandId,
+        Func<object?, CancellationToken, ValueTask<EditorAsyncCommandResult>> prepare,
+        Func<RibbonContextSnapshot?, object?, bool>? canExecute = null);
+}

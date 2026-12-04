@@ -1,10 +1,12 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Markup.Xaml.Styling;
 using ReactiveUI;
 using ReactiveUI.Avalonia;
 using System.IO;
+using ProEdit.Word.Avalonia;
 namespace ProEdit.Word.App;
 
 public partial class App : Application
@@ -49,7 +51,28 @@ public partial class App : Application
                 }
             }
 
-            desktop.MainWindow = new MainWindow(null, path);
+            var window = new MainWindow(null, path);
+            desktop.MainWindow = window;
+
+            // 未指定启动文件时，尝试恢复上次异常退出留下的完整快照。
+            if (path is null)
+            {
+                window.Opened += async (_, _) =>
+                {
+                    try
+                    {
+                        var editor = window.FindControl<WordEditorControl>("EditorControl");
+                        if (editor is not null)
+                        {
+                            await editor.TryRestoreLatestRecoveryAsync();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"Recovery prompt failed: {ex.Message}");
+                    }
+                };
+            }
         }
 
         base.OnFrameworkInitializationCompleted();

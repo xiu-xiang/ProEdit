@@ -1,14 +1,19 @@
-﻿using ProEdit.Documents;
+﻿﻿﻿using ProEdit.Documents;
 using ProEdit.Primitives;
 
 namespace ProEdit.Editing;
 
-public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoService
+public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoService, IEditorDocumentState
 {
     private readonly IEditorMutableSession _session;
     private readonly Stack<HistoryEntry> _undo = new();
     private readonly Stack<HistoryEntry> _redo = new();
     private bool _isRestoring;
+    private int _transactionDepth;
+    // 内容状态标识与保存点：撤销/重做回到同一状态时标识相同，而 Revision 始终递增。
+    private int _nextStateId = 1;
+    private int _currentStateId = 1;
+    private int _savedStateId = 1;
 
     public EditorCommandHistory(IEditorMutableSession session)
     {
@@ -19,6 +24,33 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
     public bool CanRedo => _redo.Count > 0;
     public int Version { get; private set; }
 
+    /// <inheritdoc />
+    public int ContentStateId => _currentStateId;
+
+    /// <inheritdoc />
+    public long Revision => Version;
+
+    /// <inheritdoc />
+    public bool IsDirty => _currentStateId != _savedStateId;
+
+    /// <inheritdoc />
+    public void MarkSaved()
+    {
+        _savedStateId = _currentStateId;
+    }
+
+    /// <inheritdoc />
+    public void MarkDirty()
+    {
+        // 分配一个必定不同于保存点的新状态，用于恢复副本等“未写入正式文件”的内容。
+        _currentStateId = ++_nextStateId;
+        Version++;
+    }
+
+
+    /// <summary>当前是否处于外层编辑事务中（用于嵌套命令合并）。</summary>
+    public bool IsInTransaction => _transactionDepth > 0;
+
     public bool ShouldRecord(IEditorCommand command)
     {
         return !_isRestoring && command is IEditorUndoableCommand undoable && undoable.IsUndoable;
@@ -26,16 +58,60 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
 
     public void ExecuteWithHistory(IEditorMutableSession session, IEditorCommand command, Action execute)
     {
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(execute);
+
         if (_isRestoring)
         {
             execute();
             return;
         }
 
+        // 嵌套命令属于同一事务：只执行，不单独捕获快照，避免产生多条撤销记录。
+        if (_transactionDepth > 0)
+        {
+            _transactionDepth++;
+            try
+            {
+                execute();
+            }
+            finally
+            {
+                _transactionDepth--;
+            }
+
+            return;
+        }
+
         var before = CaptureSnapshot(session);
-        execute();
+        var beforeStateId = _currentStateId;
+        _transactionDepth = 1;
+        try
+        {
+            execute();
+        }
+        catch (Exception ex)
+        {
+            // 事务失败：恢复执行前快照，不写入历史，也不清空重做栈。
+            _transactionDepth = 0;
+            try
+            {
+                RestoreSnapshot(before);
+            }
+            catch (Exception restoreEx)
+            {
+                throw new AggregateException("编辑事务失败，且回滚恢复也失败。", ex, restoreEx);
+            }
+
+            throw;
+        }
+
+        _transactionDepth = 0;
+
         var after = CaptureSnapshot(session);
-        _undo.Push(new HistoryEntry(before, after));
+        var afterStateId = ++_nextStateId;
+        _currentStateId = afterStateId;
+        _undo.Push(new HistoryEntry(before, after, beforeStateId, afterStateId));
         _redo.Clear();
         Version++;
     }
@@ -47,11 +123,21 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
             return ValueTask.CompletedTask;
         }
 
-        var entry = _undo.Pop();
+        var entry = _undo.Peek();
         _isRestoring = true;
-        RestoreSnapshot(entry.Before);
+        try
+        {
+            // 恢复成功后才移动历史栈；失败时保留原栈并让调用方收到异常。
+            RestoreSnapshot(entry.Before);
+        }
+        finally
+        {
+            _isRestoring = false;
+        }
+
+        _undo.Pop();
         _redo.Push(entry);
-        _isRestoring = false;
+        _currentStateId = entry.BeforeStateId;
         Version++;
         return ValueTask.CompletedTask;
     }
@@ -63,23 +149,36 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
             return ValueTask.CompletedTask;
         }
 
-        var entry = _redo.Pop();
+        var entry = _redo.Peek();
         _isRestoring = true;
-        RestoreSnapshot(entry.After);
+        try
+        {
+            RestoreSnapshot(entry.After);
+        }
+        finally
+        {
+            _isRestoring = false;
+        }
+
+        _redo.Pop();
         _undo.Push(entry);
-        _isRestoring = false;
+        _currentStateId = entry.AfterStateId;
         Version++;
         return ValueTask.CompletedTask;
     }
 
     public void RecordSnapshot(EditorSessionSnapshot before, EditorSessionSnapshot after)
     {
-        if (_isRestoring)
+        // 事务执行期间或恢复期间的快照由外层事务统一处理，避免重复入栈。
+        if (_isRestoring || _transactionDepth > 0)
         {
             return;
         }
 
-        _undo.Push(new HistoryEntry(before, after));
+        var beforeStateId = _currentStateId;
+        var afterStateId = ++_nextStateId;
+        _currentStateId = afterStateId;
+        _undo.Push(new HistoryEntry(before, after, beforeStateId, afterStateId));
         _redo.Clear();
         Version++;
     }
@@ -101,7 +200,11 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
         else _session.SetSelection(snapshot.Selection);
     }
 
-    private readonly record struct HistoryEntry(EditorSessionSnapshot Before, EditorSessionSnapshot After);
+    private readonly record struct HistoryEntry(
+        EditorSessionSnapshot Before,
+        EditorSessionSnapshot After,
+        int BeforeStateId,
+        int AfterStateId);
 }
 
 public readonly record struct EditorSessionSnapshot(Document Document, TextRange Selection, TextPosition Caret)

@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Xml.Linq;
@@ -36,21 +37,221 @@ public sealed class DocxImporter
 
     public ProEditDocument Load(string filePath)
     {
+        return LoadWithDiagnostics(filePath).Document ?? throw new DocumentResourceLimitException(
+            "DOCX 导入超过资源预算，已拒绝加载。请由宿主提高预算后重试。");
+    }
+
+    /// <summary>导入并返回诊断；资源超预算时 Document 为 null。</summary>
+    public DocxImportResult LoadWithDiagnostics(string filePath, DocxImportOptions? options = null)
+    {
         if (string.IsNullOrWhiteSpace(filePath))
         {
             throw new ArgumentException("File path is required.", nameof(filePath));
         }
 
-        using var wordDocument = WordprocessingDocument.Open(filePath, false);
-        return LoadDocument(wordDocument);
+        using var stream = File.OpenRead(filePath);
+        return LoadWithDiagnostics(stream, options);
     }
 
     public ProEditDocument Load(Stream stream)
     {
-        ArgumentNullException.ThrowIfNull(stream);
+        return LoadWithDiagnostics(stream).Document ?? throw new DocumentResourceLimitException(
+            "DOCX 导入超过资源预算，已拒绝加载。请由宿主提高预算后重试。");
+    }
 
-        using var wordDocument = WordprocessingDocument.Open(stream, false);
-        return LoadDocument(wordDocument);
+    /// <summary>导入并返回诊断；不执行宏或外部链接，只记录诊断。</summary>
+    public DocxImportResult LoadWithDiagnostics(Stream stream, DocxImportOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        options ??= new DocxImportOptions();
+        options.Normalize();
+        var diagnostics = new List<DocxImportDiagnostic>();
+
+        MemoryStream? buffered = null;
+        Stream effectiveStream = stream;
+        try
+        {
+            if (!stream.CanSeek)
+            {
+                buffered = new MemoryStream();
+                if (!TryBufferStream(stream, buffered, options.MaxCompressedBytes))
+                {
+                    return ResourceLimitResult(diagnostics, options, "压缩输入超过预算。");
+                }
+
+                effectiveStream = buffered;
+            }
+
+            if (!ValidatePackageBudget(effectiveStream, options, diagnostics))
+            {
+                return new DocxImportResult(null, diagnostics, true);
+            }
+
+            if (effectiveStream.CanSeek)
+            {
+                effectiveStream.Position = 0;
+            }
+
+            using var wordDocument = WordprocessingDocument.Open(effectiveStream, false);
+            CollectPreservationDiagnostics(wordDocument, diagnostics);
+            var document = LoadDocument(wordDocument);
+            return new DocxImportResult(document, diagnostics, false);
+        }
+        finally
+        {
+            buffered?.Dispose();
+        }
+    }
+
+    private static bool TryBufferStream(Stream source, MemoryStream target, long maxBytes)
+    {
+        var buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+            {
+                return false;
+            }
+
+            target.Write(buffer, 0, read);
+        }
+
+        target.Position = 0;
+        return true;
+    }
+
+    private static DocxImportResult ResourceLimitResult(
+        List<DocxImportDiagnostic> diagnostics,
+        DocxImportOptions options,
+        string message)
+    {
+        diagnostics.Add(new DocxImportDiagnostic(
+            DocxImportDiagnosticKind.ResourceLimit,
+            string.Empty,
+            null,
+            $"{message} 压缩上限={options.MaxCompressedBytes}，解压上限={options.MaxUncompressedBytes}，条目上限={options.MaxEntries}。"));
+        return new DocxImportResult(null, diagnostics, true);
+    }
+
+    private static bool ValidatePackageBudget(
+        Stream stream,
+        DocxImportOptions options,
+        List<DocxImportDiagnostic> diagnostics)
+    {
+        if (stream.CanSeek)
+        {
+            if (stream.Length > options.MaxCompressedBytes)
+            {
+                ResourceLimitResult(diagnostics, options, "压缩输入超过预算。");
+                return false;
+            }
+
+            stream.Position = 0;
+        }
+
+        long uncompressedTotal = 0;
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+        if (archive.Entries.Count > options.MaxEntries)
+        {
+            ResourceLimitResult(diagnostics, options, "包内条目数超过预算。");
+            return false;
+        }
+
+        foreach (var entry in archive.Entries)
+        {
+            uncompressedTotal += entry.Length;
+            if (uncompressedTotal > options.MaxUncompressedBytes)
+            {
+                ResourceLimitResult(diagnostics, options, $"累计解压大小超过预算（条目 {entry.FullName}）。");
+                return false;
+            }
+        }
+
+        if (stream.CanSeek)
+        {
+            stream.Position = 0;
+        }
+
+        return true;
+    }
+
+    private static void CollectPreservationDiagnostics(
+        WordprocessingDocument wordDocument,
+        List<DocxImportDiagnostic> diagnostics)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var pair in wordDocument.Parts)
+        {
+            VisitPart(pair.OpenXmlPart, visited, diagnostics);
+        }
+    }
+
+    private static void VisitPart(
+        OpenXmlPart part,
+        HashSet<string> visited,
+        List<DocxImportDiagnostic> diagnostics)
+    {
+        var uri = part.Uri.OriginalString;
+        if (!visited.Add(uri))
+        {
+            return;
+        }
+
+        var contentType = part.ContentType ?? string.Empty;
+        if (contentType.Contains("vbaProject", StringComparison.OrdinalIgnoreCase))
+        {
+            diagnostics.Add(new DocxImportDiagnostic(
+                DocxImportDiagnosticKind.Macro,
+                uri,
+                null,
+                "宏工程只保留原始部件，不自动执行。"));
+        }
+        else if (!IsKnownPartContentType(contentType))
+        {
+            diagnostics.Add(new DocxImportDiagnostic(
+                DocxImportDiagnosticKind.UnknownPart,
+                uri,
+                null,
+                $"未建模的部件内容类型：{contentType}。当前不会在保存时写回。"));
+        }
+
+        foreach (var external in part.ExternalRelationships)
+        {
+            diagnostics.Add(new DocxImportDiagnostic(
+                DocxImportDiagnosticKind.ExternalRelationship,
+                uri,
+                external.Id,
+                $"外部关系未自动加载：{external.RelationshipType} → {external.Uri}"));
+        }
+
+        foreach (var child in part.Parts)
+        {
+            VisitPart(child.OpenXmlPart, visited, diagnostics);
+        }
+    }
+
+    private static bool IsKnownPartContentType(string contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+        {
+            return false;
+        }
+
+        return contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+               || contentType.StartsWith("application/xml", StringComparison.OrdinalIgnoreCase)
+               || contentType.StartsWith("text/xml", StringComparison.OrdinalIgnoreCase)
+               || contentType.StartsWith("application/vnd.openxmlformats-officedocument", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("wordprocessingml", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("openxmlformats-package", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("drawingml", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("chart", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("oleObject", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("customXml", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("vbaProject", StringComparison.OrdinalIgnoreCase)
+               || contentType.Contains("ms-word", StringComparison.OrdinalIgnoreCase);
     }
 
     private ProEditDocument LoadDocument(WordprocessingDocument wordDocument)

@@ -569,6 +569,12 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         }
 
         var resolved = ResolveStyleIdOrNull(type, basedOnId);
+        if (WouldCreateStyleCycle(type, styleId, resolved))
+        {
+            // 拒绝形成继承环，避免解析器静默截断后样式表现不确定。
+            return false;
+        }
+
         switch (type)
         {
             case EditorStyleType.Paragraph:
@@ -617,6 +623,37 @@ public sealed class EditorStyleServiceAdapter : IStyleManagerService
         _session.RefreshLayout();
         NotifyStylesChanged();
         return true;
+    }
+
+    private bool WouldCreateStyleCycle(EditorStyleType type, string styleId, string? basedOnId)
+    {
+        var current = basedOnId;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (!string.IsNullOrWhiteSpace(current) && visited.Add(current))
+        {
+            if (string.Equals(current, styleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            current = ResolveBasedOnId(type, current);
+        }
+
+        return false;
+    }
+
+    private string? ResolveBasedOnId(EditorStyleType type, string styleId)
+    {
+        return type switch
+        {
+            EditorStyleType.Paragraph when _session.Document.Styles.ParagraphStyles.TryGetValue(styleId, out var paragraph)
+                => paragraph.BasedOnId,
+            EditorStyleType.Character when _session.Document.Styles.CharacterStyles.TryGetValue(styleId, out var character)
+                => character.BasedOnId,
+            EditorStyleType.Table when _session.Document.Styles.TableStyles.TryGetValue(styleId, out var table)
+                => table.BasedOnId,
+            _ => null
+        };
     }
 
     public bool SetStyleNext(EditorStyleType type, string styleId, string? nextStyleId)

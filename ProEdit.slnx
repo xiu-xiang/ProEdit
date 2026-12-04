@@ -105,6 +105,7 @@
     <Project Path="samples/ProEdit.Controls.Skia.Avalonia.Sample/ProEdit.Controls.Skia.Avalonia.Sample.csproj" />
     <Project Path="samples/ProEdit.Controls.Skia.Uno.Sample/ProEdit.Controls.Skia.Uno.Sample.csproj" />
     <Project Path="samples/ProEdit.Controls.Skia.Maui.Sample/ProEdit.Controls.Skia.Maui.Sample.csproj" />
+    <Project Path="samples/ProEdit.Word.Avalonia.Verification.Sample/ProEdit.Word.Avalonia.Verification.Sample.csproj" />
   </Folder>
   <Folder Name="/benchmarks/">
     <Project Path="benchmarks/ProEdit.Layout.Benchmarks/ProEdit.Layout.Benchmarks.csproj" />

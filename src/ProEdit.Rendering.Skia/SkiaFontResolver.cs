@@ -21,6 +21,8 @@ public sealed class SkiaDocumentFontResolver : ISkiaTypefaceFallbackResolver, ID
     private readonly Dictionary<EmbeddedFontData, SKTypeface> _embeddedCache = new();
     private readonly Dictionary<EmbeddedFontData, SKData> _embeddedData = new();
     private readonly Dictionary<FallbackKey, SKTypeface?> _fallbackCache = new();
+    private readonly HashSet<FontSubstitutionInfo> _substitutions = new();
+    private readonly HashSet<FontGlyphFallbackFailure> _glyphFailures = new();
     private bool _disposed;
 
     // 测量缓存只对仍有效的文档字体解析器开放。
@@ -30,6 +32,16 @@ public sealed class SkiaDocumentFontResolver : ISkiaTypefaceFallbackResolver, ID
     {
         _fonts = fonts ?? throw new ArgumentNullException(nameof(fonts));
     }
+
+    /// <summary>请求字体缺失或被替代的记录，按请求字体与替代字体去重。</summary>
+    public IReadOnlyCollection<FontSubstitutionInfo> FontSubstitutions => _substitutions;
+
+    /// <summary>无任何字体包含对应字符的缺失码位记录。</summary>
+    public IReadOnlyCollection<FontGlyphFallbackFailure> GlyphFallbackFailures => _glyphFailures;
+
+    public event EventHandler<FontSubstitutionInfo>? FontSubstituted;
+
+    public event EventHandler<FontGlyphFallbackFailure>? GlyphFallbackFailed;
 
     public SKTypeface ResolveTypeface(TextStyle style)
     {
@@ -44,7 +56,20 @@ public sealed class SkiaDocumentFontResolver : ISkiaTypefaceFallbackResolver, ID
         var typeface = ResolveEmbeddedTypeface(style, family);
         if (typeface is null)
         {
-            typeface = ResolveSystemTypeface(style, family) ?? SKTypeface.Default;
+            typeface = ResolveSystemTypeface(style, family);
+            if (typeface is null)
+            {
+                RecordSubstitution(family, SKTypeface.Default.FamilyName ?? "Default");
+                typeface = SKTypeface.Default;
+            }
+            else if (!FamilyMatches(typeface, family))
+            {
+                RecordSubstitution(family, typeface.FamilyName ?? "Default");
+            }
+        }
+        else if (!FamilyMatches(typeface, family))
+        {
+            RecordSubstitution(family, typeface.FamilyName ?? "Embedded");
         }
 
         _cache[key] = typeface;
@@ -87,8 +112,50 @@ public sealed class SkiaDocumentFontResolver : ISkiaTypefaceFallbackResolver, ID
         var typeface = manager.MatchCharacter(family, weight, SKFontStyleWidth.Normal, slant, bcp47, rune.Value)
                        ?? manager.MatchCharacter(null, weight, SKFontStyleWidth.Normal, slant, bcp47, rune.Value);
 
+        if (typeface is null)
+        {
+            RecordGlyphFailure(style.FontFamily ?? string.Empty, rune.Value);
+        }
+
         _fallbackCache[key] = typeface;
         return typeface;
+    }
+
+    private void RecordSubstitution(string requestedFamily, string resolvedFamily)
+    {
+        var substitution = new FontSubstitutionInfo(requestedFamily, resolvedFamily);
+        if (_substitutions.Add(substitution))
+        {
+            FontSubstituted?.Invoke(this, substitution);
+        }
+    }
+
+    private void RecordGlyphFailure(string requestedFamily, int codepoint)
+    {
+        var failure = new FontGlyphFallbackFailure(requestedFamily, codepoint);
+        if (_glyphFailures.Add(failure))
+        {
+            GlyphFallbackFailed?.Invoke(this, failure);
+        }
+    }
+
+    private static bool FamilyMatches(SKTypeface typeface, string requestedFamily)
+    {
+        if (string.IsNullOrWhiteSpace(requestedFamily))
+        {
+            return true;
+        }
+
+        var resolved = typeface.FamilyName;
+        if (string.IsNullOrWhiteSpace(resolved))
+        {
+            return false;
+        }
+
+        // Word 字体族可能以逗号分隔候选列表；比较第一个候选即可判断是否发生替代。
+        var firstCandidate = requestedFamily.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var requested = firstCandidate.Length > 0 ? firstCandidate[0].Trim('"', '\'') : requestedFamily.Trim();
+        return string.Equals(requested, resolved, StringComparison.OrdinalIgnoreCase);
     }
 
     private SKTypeface? ResolveEmbeddedTypeface(TextStyle style, string family)
@@ -252,6 +319,8 @@ public sealed class SkiaDocumentFontResolver : ISkiaTypefaceFallbackResolver, ID
         _embeddedCache.Clear();
         _fallbackCache.Clear();
         _embeddedData.Clear();
+        _substitutions.Clear();
+        _glyphFailures.Clear();
     }
 
     private static void DisposeTypefaces(IEnumerable<SKTypeface?> typefaces, HashSet<SKTypeface> disposed)

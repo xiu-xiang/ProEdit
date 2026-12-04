@@ -1,0 +1,17 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="ProEdit.Word.Avalonia.Verification.Sample.DesktopVerificationApp"
+             RequestedThemeVariant="Default">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <!-- 与正式应用共用 Word 编辑器资源。 -->
+                <ResourceInclude Source="avares://ProEdit.Word.Avalonia/WordEditorResources.axaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+    <Application.Styles>
+        <FluentTheme />
+        <StyleInclude Source="avares://ProEdit.Ribbon.Avalonia/WordRibbonTheme.axaml" />
+    </Application.Styles>
+</Application>

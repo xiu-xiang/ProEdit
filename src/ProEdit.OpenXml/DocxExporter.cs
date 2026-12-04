@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
 using DocumentFormat.OpenXml;
@@ -656,10 +657,27 @@ public sealed class DocxExporter
             listMap[listDefinition.Id] = numId;
         }
 
+        // 同一 ListId 的多级段落必须共用同一个编号实例，否则重新打开后编号关系会丢失。
+        var syntheticDefinitions = new Dictionary<int, (int NumId, ListDefinition Definition)>();
         foreach (var info in EnumerateListInfos(document))
         {
             if (info.ListId.HasValue && listMap.ContainsKey(info.ListId.Value))
             {
+                continue;
+            }
+
+            if (info.ListId.HasValue)
+            {
+                var sourceId = info.ListId.Value;
+                if (!syntheticDefinitions.TryGetValue(sourceId, out var entry))
+                {
+                    var id = AllocateId();
+                    entry = (id, new ListDefinition(id));
+                    syntheticDefinitions[sourceId] = entry;
+                    listMap[sourceId] = id;
+                }
+
+                AddListLevel(entry.Definition, info);
                 continue;
             }
 
@@ -670,10 +688,17 @@ public sealed class DocxExporter
             }
 
             var numId = AllocateId();
-            var definition = BuildListDefinition(info, numId);
+            var definition = new ListDefinition(numId);
+            AddListLevel(definition, info);
             numbering.Append(CreateAbstractNumbering(definition, numId));
             numbering.Append(CreateNumberingInstance(numId, numId));
             listInfoMap[key] = numId;
+        }
+
+        foreach (var entry in syntheticDefinitions.Values)
+        {
+            numbering.Append(CreateAbstractNumbering(entry.Definition, entry.NumId));
+            numbering.Append(CreateNumberingInstance(entry.NumId, entry.NumId));
         }
 
         var bulletId = AllocateId();
@@ -952,9 +977,8 @@ public sealed class DocxExporter
             info.TabStop);
     }
 
-    private static ListDefinition BuildListDefinition(ListInfo info, int listId)
+    private static void AddListLevel(ListDefinition definition, ListInfo info)
     {
-        var definition = new ListDefinition(listId);
         var format = ResolveListNumberFormat(info);
         var levelText = info.LevelText;
         var bulletSymbol = info.BulletSymbol;
@@ -986,7 +1010,6 @@ public sealed class DocxExporter
             TabStop = info.TabStop
         };
         definition.Levels[level.Level] = level;
-        return definition;
     }
 
     private static ListNumberFormat ResolveListNumberFormat(ListInfo info)
@@ -9999,6 +10022,8 @@ public sealed class DocxExporter
     private sealed class ImageWriter
     {
         private readonly OpenXmlPartContainer _container;
+        // 同一部件内相同内容与类型的图片共享一个媒体部件，避免重复保存导致体积膨胀。
+        private readonly Dictionary<string, string> _relationshipIds = new(StringComparer.Ordinal);
 
         public ImageWriter(OpenXmlPartContainer container)
         {
@@ -10007,6 +10032,12 @@ public sealed class DocxExporter
 
         public string AddImage(ImageInline image)
         {
+            var key = BuildKey(image);
+            if (_relationshipIds.TryGetValue(key, out var existingId))
+            {
+                return existingId;
+            }
+
             var imagePart = _container switch
             {
                 MainDocumentPart mainPart => mainPart.AddImagePart(image.ContentType),
@@ -10016,7 +10047,19 @@ public sealed class DocxExporter
             };
             using var stream = new MemoryStream(image.Data);
             imagePart.FeedData(stream);
-            return _container.GetIdOfPart(imagePart);
+            var relationshipId = _container.GetIdOfPart(imagePart);
+            _relationshipIds[key] = relationshipId;
+            return relationshipId;
+        }
+
+        private static string BuildKey(ImageInline image)
+        {
+            if (image.Data.Length == 0)
+            {
+                return image.ContentType + "|empty";
+            }
+
+            return image.ContentType + "|" + Convert.ToHexString(SHA256.HashData(image.Data));
         }
 
         public DiagramRelationshipIds AddDiagram(DiagramInfo diagram)

@@ -49,6 +49,8 @@ public static class EditorHomeCommandIds
         public const string ListBullets = "para.list.bullets";
         public const string ListNumbering = "para.list.numbering";
         public const string ListMultilevel = "para.list.multilevel";
+        public const string ListContinueNumbering = "para.list.continue";
+        public const string ListRestartNumbering = "para.list.restart";
         public const string IndentIncrease = "para.indent.increase";
         public const string IndentDecrease = "para.indent.decrease";
         public const string TabStopAdd = "para.tab.add";

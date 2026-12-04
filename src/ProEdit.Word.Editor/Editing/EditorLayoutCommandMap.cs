@@ -220,22 +220,47 @@ public sealed class EditorLayoutCommandMap
 
         var currentSectionIndex = ResolveCurrentSectionIndex();
         var currentSection = EnsureSection(currentSectionIndex);
+        var newSectionIndex = currentSectionIndex + 1;
         var newSection = new DocumentSection(
             currentSection.Properties.Clone(),
-            _session.Document.Header,
-            _session.Document.Footer,
-            _session.Document.FirstHeader,
-            _session.Document.FirstFooter,
-            _session.Document.EvenHeader,
-            _session.Document.EvenFooter);
-        _session.Document.Sections.Add(newSection);
-        var newSectionIndex = _session.Document.Sections.Count - 1;
+            currentSection.Header,
+            currentSection.Footer,
+            currentSection.FirstHeader,
+            currentSection.FirstFooter,
+            currentSection.EvenHeader,
+            currentSection.EvenFooter);
+
+        // 在光标所在节之后插入新节，并同步后续分节符索引，避免中间插入后节顺序错乱。
+        _session.Document.Sections.Insert(newSectionIndex, newSection);
+        RenumberSectionBreaks(_session.Document.Blocks, newSectionIndex);
 
         _session.InsertBlock(new SectionBreakBlock
         {
             BreakType = breakType,
             SectionIndex = newSectionIndex
         });
+    }
+
+    private static void RenumberSectionBreaks(IEnumerable<Block> blocks, int fromIndex)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case SectionBreakBlock sectionBreak
+                    when sectionBreak.SectionIndex.HasValue && sectionBreak.SectionIndex.Value >= fromIndex:
+                    sectionBreak.SectionIndex = sectionBreak.SectionIndex.Value + 1;
+                    break;
+                case TableBlock table:
+                    foreach (var row in table.Rows)
+                    foreach (var cell in row.Cells)
+                    {
+                        RenumberSectionBreaks(cell.Blocks, fromIndex);
+                    }
+
+                    break;
+            }
+        }
     }
 
     private SectionProperties ResolveCurrentSectionProperties()

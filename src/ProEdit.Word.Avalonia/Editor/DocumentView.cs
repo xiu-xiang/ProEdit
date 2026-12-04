@@ -6,6 +6,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Input.TextInput;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Rendering.SceneGraph;
@@ -114,7 +115,9 @@ public sealed class DocumentView : Control, ILogicalScrollable
     public static readonly StyledProperty<Color> SurfaceColorProperty =
         AvaloniaProperty.Register<DocumentView, Color>(nameof(SurfaceColor), new Color(255, 238, 241, 245));
 
-    private readonly EditorKernel _kernel = new EditorKernel(new LegacyEditorSessionFactory());
+    private readonly WordEditorSessionFactory _sessionFactory = new();
+    private readonly EditorKernel _kernel;
+    private readonly WordTextInputMethodClient _imeClient;
     private EditorController _editor;
     private AvaloniaEditorInputAdapter _inputAdapter = null!;
     private readonly SkiaTextMeasurer _textMeasurer = new SkiaTextMeasurer();
@@ -283,6 +286,13 @@ public sealed class DocumentView : Control, ILogicalScrollable
     public DocumentView()
     {
         Focusable = true;
+        _kernel = new EditorKernel(_sessionFactory);
+        _imeClient = new WordTextInputMethodClient(this);
+        AddHandler(TextInputMethodClientRequestedEvent, (_, args) =>
+        {
+            // 只读时不提供输入法客户端，避免预编辑进入只读文档。
+            args.Client = _isReadOnly ? null : _imeClient;
+        });
         _renderOptions.ZoomFactor = _zoomFactor;
         _renderOptions.SvgRasterizationScale = _zoomFactor;
         _defaultCommentHighlightColor = _renderOptions.CommentHighlightColor;
@@ -641,6 +651,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
 
         if (HandleTextInputCore(e.Text.AsSpan()))
         {
+            // 平台提交后清除预编辑，避免重复绘制。
+            _imeClient.ClearComposition();
             e.Handled = true;
         }
     }
@@ -693,6 +705,23 @@ public sealed class DocumentView : Control, ILogicalScrollable
         if (_isLoading)
         {
             return;
+        }
+
+        // 组合输入期间由输入法拥有 Enter/退格/方向键/Esc，文档内容与选区保持不变。
+        if (_imeClient.IsComposing)
+        {
+            if (e.Key == Key.Escape)
+            {
+                _imeClient.Cancel(true);
+                e.Handled = true;
+                return;
+            }
+
+            if (IsInputMethodOwnedKey(e.Key))
+            {
+                e.Handled = true;
+                return;
+            }
         }
 
         if (HandleZoomShortcut(e))
@@ -2803,6 +2832,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         DrawRevisionBalloons(context, effectiveOffset);
         DrawInkPreview(context, effectiveOffset);
         DrawInkReplayOverlay(context, effectiveOffset);
+        _imeClient.Draw(context, effectiveOffset);
     }
 
     public void LoadDocument(Document document)
@@ -2834,7 +2864,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
 
         var editor = await Task.Run(() =>
         {
-            var newEditor = new EditorController(_textMeasurer, document);
+            var newEditor = _sessionFactory.CreateController(_textMeasurer, document);
             newEditor.UpdateLayout(width, height);
             return newEditor;
         }).ConfigureAwait(true);
@@ -3697,6 +3727,258 @@ public sealed class DocumentView : Control, ILogicalScrollable
         var topLeft = DocToView(new DocPoint(rect.X, rect.Y), effectiveOffset);
         var bottomRight = DocToView(new DocPoint(rect.Right, rect.Bottom), effectiveOffset);
         return new Rect(topLeft, bottomRight);
+    }
+
+    /// <summary>
+    /// 把 Avalonia 输入法协议适配到编辑器会话：预编辑只绘制在呈现层，
+    /// 不进入文档模型或撤销栈；提交时由平台文本事件一次性写入。
+    /// </summary>
+    private sealed class WordTextInputMethodClient : TextInputMethodClient
+    {
+        private readonly DocumentView _owner;
+        private string _preedit = string.Empty;
+        private int _cursor;
+        private FormattedText? _formatted;
+        private double _prefixWidth;
+        private Document? _compositionDocument;
+        private TextRange _compositionSelection;
+        private bool _settingSelection;
+
+        public WordTextInputMethodClient(DocumentView owner)
+        {
+            _owner = owner;
+        }
+
+        public bool IsComposing => _preedit.Length > 0;
+
+        public override Visual TextViewVisual => _owner;
+
+        public override bool SupportsPreedit => true;
+
+        public override bool SupportsSurroundingText =>
+            _owner._editor.SelectedTableCells.Count == 0
+            && _owner._editor.Selection.Start.ParagraphIndex == _owner._editor.Selection.End.ParagraphIndex;
+
+        public override string SurroundingText
+        {
+            get
+            {
+                var document = _owner._editor.Document;
+                var index = _owner._editor.Caret.ParagraphIndex;
+                return document.ParagraphCount == 0 || index < 0 || index >= document.ParagraphCount
+                    ? string.Empty
+                    : DocumentEditHelpers.GetParagraphText(document.GetParagraph(index));
+            }
+        }
+
+        public override TextSelection Selection
+        {
+            get
+            {
+                var selection = _owner._editor.Selection;
+                return SupportsSurroundingText
+                    ? new TextSelection(selection.Start.Offset, selection.End.Offset)
+                    : new TextSelection(_owner._editor.Caret.Offset, _owner._editor.Caret.Offset);
+            }
+            set
+            {
+                if (_owner._isReadOnly || !SupportsSurroundingText)
+                {
+                    return;
+                }
+
+                var length = SurroundingText.Length;
+                var paragraph = _owner._editor.Caret.ParagraphIndex;
+                var range = new TextRange(
+                    new TextPosition(paragraph, Math.Clamp(value.Start, 0, length)),
+                    new TextPosition(paragraph, Math.Clamp(value.End, 0, length)));
+                if (range.Equals(_owner._editor.Selection))
+                {
+                    return;
+                }
+
+                _settingSelection = true;
+                try
+                {
+                    _owner._editor.SetSelection(range);
+                    if (IsComposing)
+                    {
+                        _compositionSelection = _owner._editor.Selection;
+                    }
+                }
+                finally
+                {
+                    _settingSelection = false;
+                }
+
+                RaiseCursorRectangleChanged();
+            }
+        }
+
+        public override Rect CursorRectangle
+        {
+            get
+            {
+                var rectangle = BaseRectangle();
+                if (IsComposing)
+                {
+                    EnsureFormatted();
+                    rectangle = rectangle.WithX(rectangle.X + _prefixWidth);
+                }
+
+                return rectangle;
+            }
+        }
+
+        private Rect BaseRectangle()
+        {
+            var position = IsComposing ? _compositionSelection.Normalize().Start : _owner._editor.Caret;
+            if (!_owner._editor.TryGetCaretPoint(position, out var point, out var lineIndex)
+                && !_owner._editor.TryGetCaretPoint(out point, out lineIndex))
+            {
+                return new Rect(0, 0, 1, 18);
+            }
+
+            var viewPoint = _owner.DocToView(point, _owner.GetEffectiveScrollOffset());
+            var height = lineIndex >= 0 && lineIndex < _owner._editor.Layout.Lines.Count
+                ? _owner._editor.Layout.Lines[lineIndex].LineHeight
+                : _owner._editor.Document.DefaultTextStyle.FontSize * 1.2f;
+            return new Rect(
+                viewPoint.X,
+                viewPoint.Y,
+                Math.Max(1, _owner._zoomFactor),
+                Math.Max(1, height * _owner._zoomFactor));
+        }
+
+        public override void SetPreeditText(string? text)
+        {
+            SetPreeditText(text, null);
+        }
+
+        public override void SetPreeditText(string? text, int? cursorPos)
+        {
+            if (_owner._isReadOnly)
+            {
+                Cancel(false);
+                return;
+            }
+
+            if (!IsComposing)
+            {
+                _compositionDocument = _owner._editor.Document;
+                _compositionSelection = _owner._editor.Selection;
+            }
+
+            _preedit = text ?? string.Empty;
+            _cursor = Math.Clamp(cursorPos ?? _preedit.Length, 0, _preedit.Length);
+            _formatted = null;
+            RaiseCursorRectangleChanged();
+            _owner.InvalidateVisual();
+        }
+
+        /// <summary>平台提交文本后清除预编辑。</summary>
+        public void ClearComposition()
+        {
+            if (!IsComposing)
+            {
+                return;
+            }
+
+            _preedit = string.Empty;
+            _formatted = null;
+            _prefixWidth = 0;
+            _compositionDocument = null;
+            RaiseCursorRectangleChanged();
+            _owner.InvalidateVisual();
+        }
+
+        public void Cancel(bool reset)
+        {
+            var composing = IsComposing;
+            ClearComposition();
+            if (reset && composing)
+            {
+                RequestReset();
+            }
+        }
+
+        /// <summary>文档、选区或权限变化时取消过期组合，防止提交到错误位置。</summary>
+        public void NotifyDocumentChanged()
+        {
+            if (IsComposing
+                && !_settingSelection
+                && (_owner._isReadOnly
+                    || !ReferenceEquals(_owner._editor.Document, _compositionDocument)
+                    || !_owner._editor.Selection.Equals(_compositionSelection)))
+            {
+                Cancel(true);
+            }
+
+            _formatted = null;
+            RaiseSurroundingTextChanged();
+            RaiseSelectionChanged();
+            RaiseCursorRectangleChanged();
+        }
+
+        public void NotifyViewportChanged()
+        {
+            _formatted = null;
+            RaiseCursorRectangleChanged();
+        }
+
+        public void Draw(DrawingContext context, Vector effectiveOffset)
+        {
+            if (!IsComposing || _owner._isReadOnly)
+            {
+                return;
+            }
+
+            EnsureFormatted();
+            var rectangle = BaseRectangle();
+            var y = rectangle.Y + Math.Max(0, (rectangle.Height - _formatted!.Height) / 2);
+            var area = new Rect(
+                rectangle.X,
+                y,
+                Math.Max(2, _formatted.WidthIncludingTrailingWhitespace),
+                _formatted.Height);
+            context.DrawRectangle(Brushes.White, null, area);
+            context.DrawText(_formatted, area.TopLeft);
+            var pen = new Pen(Brushes.DodgerBlue, 1);
+            context.DrawLine(pen, area.BottomLeft, area.BottomRight);
+            context.DrawLine(pen, new Point(area.X + _prefixWidth, area.Top), new Point(area.X + _prefixWidth, area.Bottom));
+        }
+
+        private void EnsureFormatted()
+        {
+            if (_formatted is not null)
+            {
+                return;
+            }
+
+            var style = _owner._editor.Document.DefaultTextStyle;
+            var face = new Typeface(
+                style.FontFamilyEastAsia ?? style.FontFamily ?? "Segoe UI",
+                style.FontStyle == DocFontStyle.Italic ? FontStyle.Italic : FontStyle.Normal,
+                style.FontWeight == DocFontWeight.Bold ? FontWeight.Bold : FontWeight.Normal);
+            var size = Math.Max(1, style.FontSize * _owner._zoomFactor);
+            _formatted = Format(_preedit, face, size);
+            _prefixWidth = _cursor == 0
+                ? 0
+                : _cursor == _preedit.Length
+                    ? _formatted.WidthIncludingTrailingWhitespace
+                    : Format(_preedit[.._cursor], face, size).WidthIncludingTrailingWhitespace;
+        }
+
+        private static FormattedText Format(string text, Typeface face, double size)
+        {
+            return new FormattedText(
+                text,
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                face,
+                size,
+                Brushes.Black);
+        }
     }
 
     private void UpdatePointerCursor(Cursor? cursor)
@@ -6120,6 +6402,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
     {
         public HeaderFooterEditMode Mode { get; }
         public HeaderFooterTarget Target { get; }
+        /// <summary>当前页所属节；提交时用于取消链接到前一节。</summary>
+        public int PageSectionIndex { get; }
         public Document Document { get; }
         public EditorController Editor { get; }
         public AvaloniaEditorInputAdapter InputAdapter { get; }
@@ -6127,12 +6411,14 @@ public sealed class DocumentView : Control, ILogicalScrollable
         public HeaderFooterEditSession(
             HeaderFooterEditMode mode,
             HeaderFooterTarget target,
+            int pageSectionIndex,
             Document document,
             EditorController editor,
             AvaloniaEditorInputAdapter inputAdapter)
         {
             Mode = mode;
             Target = target;
+            PageSectionIndex = pageSectionIndex;
             Document = document ?? throw new ArgumentNullException(nameof(document));
             Editor = editor ?? throw new ArgumentNullException(nameof(editor));
             InputAdapter = inputAdapter ?? throw new ArgumentNullException(nameof(inputAdapter));
@@ -6213,7 +6499,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
     private EditorController CreateEditor(Document document)
     {
         ConfigureMeasurer(document);
-        var editor = new EditorController(_textMeasurer, document);
+        var editor = _sessionFactory.CreateController(_textMeasurer, document);
         _editor = editor;
         EditorHomeServiceRegistry.Register(
             _kernel.Services,
@@ -6303,6 +6589,14 @@ public sealed class DocumentView : Control, ILogicalScrollable
         DisableCollaboration();
     }
 
+    private static bool IsInputMethodOwnedKey(Key key)
+    {
+        return key is Key.Enter or Key.Back or Key.Delete
+            or Key.Left or Key.Right or Key.Up or Key.Down
+            or Key.Home or Key.End or Key.PageUp or Key.PageDown
+            or Key.Tab;
+    }
+
     private void ApplyEditorState()
     {
         _editor.Changed += OnEditorChanged;
@@ -6316,6 +6610,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         UpdateShapeTextSessionLayout();
         UpdateCommentAnchors();
         UpdateRevisionAnchors();
+        _imeClient.NotifyDocumentChanged();
         InvalidateVisual();
         UpdateLocalPresence();
         EditorStateChanged?.Invoke(this, EventArgs.Empty);
@@ -6332,6 +6627,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         UpdateShapeTextSessionLayout();
         UpdateCommentAnchors();
         UpdateRevisionAnchors();
+        _imeClient.NotifyDocumentChanged();
         InvalidateVisual();
         UpdateLocalPresence();
         EditorStateChanged?.Invoke(this, EventArgs.Empty);
@@ -6950,7 +7246,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         }
 
         var document = BuildHeaderFooterDocument(_editor.Document, hit.Target, hit.Mode);
-        var editor = new EditorController(_textMeasurer, document);
+        var editor = _sessionFactory.CreateController(_textMeasurer, document);
         services = new EditorServices();
         var dispatcher = new EditorCommandDispatcher();
         new BasicEditingModule().Register(new EditorModuleContext(services, dispatcher));
@@ -6988,7 +7284,13 @@ public sealed class DocumentView : Control, ILogicalScrollable
             () => _acceptsReturn,
             () => _isReadOnly);
         var inputAdapter = new AvaloniaEditorInputAdapter(inputRouter);
-        session = new HeaderFooterEditSession(hit.Mode, hit.Target, document, editor, inputAdapter);
+        var pageSectionIndex = hit.Target.SectionIndex;
+        if ((uint)hit.PageIndex < (uint)_editor.Layout.PageSections.Count)
+        {
+            pageSectionIndex = _editor.Layout.PageSections[hit.PageIndex].SectionIndex;
+        }
+
+        session = new HeaderFooterEditSession(hit.Mode, hit.Target, pageSectionIndex, document, editor, inputAdapter);
         return true;
     }
 
@@ -7007,7 +7309,10 @@ public sealed class DocumentView : Control, ILogicalScrollable
         var request = new EditorHeaderFooterUpdateRequest(
             _headerFooterSession.Editor.Document.Blocks,
             _headerFooterSession.Editor.Document,
-            _headerFooterSession.Target.Container);
+            _headerFooterSession.Target.Container,
+            _headerFooterSession.PageSectionIndex,
+            _headerFooterSession.Target.Variant,
+            _headerFooterSession.Mode == HeaderFooterEditMode.Footer);
         var commandId = _headerFooterSession.Mode == HeaderFooterEditMode.Footer
             ? EditorInsertCommandIds.HeaderFooter.Footer
             : EditorInsertCommandIds.HeaderFooter.Header;
@@ -7335,7 +7640,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         session = null!;
         services = null!;
         var document = BuildShapeTextDocument(_editor.Document, textBox);
-        var editor = new EditorController(_textMeasurer, document);
+        var editor = _sessionFactory.CreateController(_textMeasurer, document);
         services = new EditorServices();
         var dispatcher = new EditorCommandDispatcher();
         new BasicEditingModule().Register(new EditorModuleContext(services, dispatcher));
@@ -8373,6 +8678,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         _extent = new Size(extentWidth, extentHeight);
         _scrollOffset = ClampOffset(targetOffset ?? _scrollOffset);
         RaiseScrollInvalidated(EventArgs.Empty);
+        _imeClient.NotifyViewportChanged();
     }
 
     private Vector ClampOffset(Vector offset)

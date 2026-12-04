@@ -1,6 +1,8 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:ProEdit.Word.Avalonia"
         x:Class="ProEdit.Word.Avalonia.FindReplaceDialog"
+        x:DataType="local:FindReplaceDialogViewModel"
         Width="360"
         Height="240"
         WindowStartupLocation="CenterOwner"
@@ -14,26 +16,32 @@
                VerticalAlignment="Center" />
     <TextBox x:Name="FindTextBox"
              Grid.Column="1"
-             MinWidth="200" />
+             MinWidth="200"
+             Text="{Binding FindText}" />
     <TextBlock x:Name="ReplaceLabel"
                Grid.Row="1"
                Text="Replace with:"
-               VerticalAlignment="Center" />
+               VerticalAlignment="Center"
+               IsVisible="{Binding IsReplaceMode}" />
     <TextBox x:Name="ReplaceTextBox"
              Grid.Row="1"
              Grid.Column="1"
-             MinWidth="200" />
+             MinWidth="200"
+             Text="{Binding ReplaceText}"
+             IsVisible="{Binding IsReplaceMode}" />
     <StackPanel Grid.Row="2"
                 Grid.ColumnSpan="2"
                 Orientation="Horizontal"
                 Spacing="12">
       <CheckBox x:Name="MatchCaseCheck"
-                Content="Match case" />
+                Content="Match case"
+                IsChecked="{Binding MatchCase}" />
       <CheckBox x:Name="WholeWordCheck"
-                Content="Whole word" />
+                Content="Whole word"
+                IsChecked="{Binding WholeWord}" />
       <CheckBox x:Name="WrapCheck"
                 Content="Wrap"
-                IsChecked="True" />
+                IsChecked="{Binding Wrap}" />
     </StackPanel>
     <StackPanel Grid.Row="3"
                 Grid.ColumnSpan="2"
@@ -41,15 +49,17 @@
                 HorizontalAlignment="Right"
                 Spacing="8">
       <Button Content="Find Next"
-              Click="OnFindNextClick" />
+              Command="{Binding FindNextCommand}" />
       <Button x:Name="ReplaceButton"
               Content="Replace"
-              Click="OnReplaceClick" />
+              Command="{Binding ReplaceCommand}"
+              IsVisible="{Binding IsReplaceMode}" />
       <Button x:Name="ReplaceAllButton"
               Content="Replace All"
-              Click="OnReplaceAllClick" />
+              Command="{Binding ReplaceAllCommand}"
+              IsVisible="{Binding IsReplaceMode}" />
       <Button Content="Close"
-              Click="OnCloseClick" />
+              Command="{Binding CloseCommand}" />
     </StackPanel>
   </Grid>
 </Window>

@@ -80,6 +80,39 @@ public sealed class EditorFormattingStateAdapter : IFormattingState
 
         if (selection.IsEmpty)
         {
+            // 空选区若存在待定输入属性，优先显示待应用样式而非当前 run 样式。
+            if (_session is IEditorTypingStyleSession { PendingTypingStyle: { } pending })
+            {
+                AccumulatePending(
+                    pending,
+                    ref fontFamily,
+                    ref fontSize,
+                    ref bold,
+                    ref italic,
+                    ref underline,
+                    ref underlineStyle,
+                    ref strikethrough,
+                    ref fontColor,
+                    ref highlightColor,
+                    ref underlineColor,
+                    ref smallCaps,
+                    ref caps,
+                    ref verticalPosition,
+                    ref letterSpacing,
+                    ref horizontalScale,
+                    ref baselineOffset,
+                    ref textOutline,
+                    ref textShadow,
+                    ref textEmboss,
+                    ref textImprint,
+                    ref ligatures,
+                    ref contextualAlternates,
+                    ref numberForm,
+                    ref numberSpacing,
+                    ref stylisticSets);
+            }
+            else
+            {
             var paragraphIndex = Math.Clamp(selection.Start.ParagraphIndex, 0, paragraphCount - 1);
             var paragraph = _session.GetParagraphFast(paragraphIndex);
             var style = ResolveStyleAtCaret(paragraph, selection.Start.Offset);
@@ -110,6 +143,7 @@ public sealed class EditorFormattingStateAdapter : IFormattingState
                 ref numberForm,
                 ref numberSpacing,
                 ref stylisticSets);
+            }
         }
         else
         {
@@ -428,6 +462,76 @@ public sealed class EditorFormattingStateAdapter : IFormattingState
     }
 
     private static string ResolveFontFamily(TextStyle style)
+    {
+        if (!string.IsNullOrWhiteSpace(style.FontFamily))
+        {
+            return style.FontFamily;
+        }
+
+        return style.FontFamilyAscii
+               ?? style.FontFamilyHighAnsi
+               ?? style.FontFamilyEastAsia
+               ?? style.FontFamilyComplexScript
+               ?? string.Empty;
+    }
+
+    /// <summary>把待定输入属性映射为与当前样式相同的三态快照。</summary>
+    private static void AccumulatePending(
+        TextStyleProperties style,
+        ref EditorValueAccumulator<string> fontFamily,
+        ref EditorValueAccumulator<float> fontSize,
+        ref EditorValueAccumulator<bool> bold,
+        ref EditorValueAccumulator<bool> italic,
+        ref EditorValueAccumulator<bool> underline,
+        ref EditorValueAccumulator<DocUnderlineStyle> underlineStyle,
+        ref EditorValueAccumulator<bool> strikethrough,
+        ref EditorValueAccumulator<DocColor> fontColor,
+        ref NullableEditorValueAccumulator<DocColor> highlightColor,
+        ref NullableEditorValueAccumulator<DocColor> underlineColor,
+        ref EditorValueAccumulator<bool> smallCaps,
+        ref EditorValueAccumulator<bool> caps,
+        ref EditorValueAccumulator<DocVerticalPosition> verticalPosition,
+        ref EditorValueAccumulator<float> letterSpacing,
+        ref EditorValueAccumulator<float> horizontalScale,
+        ref EditorValueAccumulator<float> baselineOffset,
+        ref EditorValueAccumulator<bool> textOutline,
+        ref EditorValueAccumulator<bool> textShadow,
+        ref EditorValueAccumulator<bool> textEmboss,
+        ref EditorValueAccumulator<bool> textImprint,
+        ref NullableEditorValueAccumulator<DocLigatureOptions> ligatures,
+        ref NullableEditorValueAccumulator<bool> contextualAlternates,
+        ref NullableEditorValueAccumulator<DocNumberForm> numberForm,
+        ref NullableEditorValueAccumulator<DocNumberSpacing> numberSpacing,
+        ref NullableEditorValueAccumulator<uint> stylisticSets)
+    {
+        fontFamily.Add(ResolveFontFamily(style));
+        fontSize.Add(style.FontSize ?? 0f);
+        bold.Add(style.FontWeight == DocFontWeight.Bold);
+        italic.Add(style.FontStyle == DocFontStyle.Italic);
+        underline.Add(style.Underline ?? false);
+        underlineStyle.Add(style.UnderlineStyle ?? DocUnderlineStyle.None);
+        strikethrough.Add(style.Strikethrough ?? false);
+        fontColor.Add(style.Color ?? DocColor.Black);
+        highlightColor.Add(style.HighlightColor);
+        underlineColor.Add(style.UnderlineColor);
+        smallCaps.Add(style.SmallCaps ?? false);
+        caps.Add(style.Caps ?? false);
+        verticalPosition.Add(style.VerticalPosition ?? DocVerticalPosition.Normal);
+        letterSpacing.Add(style.LetterSpacing ?? 0f);
+        horizontalScale.Add(style.HorizontalScale ?? 1f);
+        baselineOffset.Add(style.BaselineOffset ?? 0f);
+        textOutline.Add(style.Effects?.Outline?.Enabled ?? false);
+        textShadow.Add(style.Effects?.Shadow?.Enabled ?? false);
+        textEmboss.Add(style.Effects?.Emboss ?? false);
+        textImprint.Add(style.Effects?.Imprint ?? false);
+        ligatures.Add(style.OpenTypeFeatures?.Ligatures);
+        contextualAlternates.Add(style.OpenTypeFeatures?.ContextualAlternates);
+        numberForm.Add(style.OpenTypeFeatures?.NumberForm);
+        numberSpacing.Add(style.OpenTypeFeatures?.NumberSpacing);
+        stylisticSets.Add(style.OpenTypeFeatures?.StylisticSets);
+    }
+
+    private static string ResolveFontFamily(TextStyleProperties style)
     {
         if (!string.IsNullOrWhiteSpace(style.FontFamily))
         {

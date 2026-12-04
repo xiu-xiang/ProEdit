@@ -7,7 +7,11 @@ using ProEdit.OpenXml;
 
 namespace ProEdit.Word.Avalonia;
 
-public sealed class AvaloniaClipboardService : IClipboardService
+/// <summary>
+/// Avalonia 平台剪贴板适配。对外提供真正的异步读写（<see cref="IPlatformClipboard"/>），
+/// 同时保留同步 <see cref="IClipboardService"/> 作为已读取内容的兼容适配。
+/// </summary>
+public sealed class AvaloniaClipboardService : IClipboardService, IClipboardWriteResult, IPlatformClipboard
 {
     private static readonly DataFormat<string> HtmlFormat = DataFormat.CreateStringPlatformFormat("text/html");
     private static readonly DataFormat<string> HtmlWindowsFormat = DataFormat.CreateStringPlatformFormat("HTML Format");
@@ -32,8 +36,6 @@ public sealed class AvaloniaClipboardService : IClipboardService
     private readonly Func<bool>? _canCutEvaluator;
     private readonly Func<bool>? _canPasteEvaluator;
     private readonly IReadOnlyList<string> _formats;
-    private string? _lastText;
-    private ClipboardContent? _content;
 
     public AvaloniaClipboardService(
         Func<IClipboard?> clipboardProvider,
@@ -53,120 +55,89 @@ public sealed class AvaloniaClipboardService : IClipboardService
 
     public bool CanCut => _canCutEvaluator?.Invoke() ?? CanCopy;
 
-    public bool CanPaste => _canPasteEvaluator?.Invoke()
-                            ?? _content is not null
-                            || TryGetText(out _)
-                            || HasSupportedClipboardFormats();
+    // 状态查询不访问系统剪贴板；实际点击时读取并在失败时给出空结果。
+    public bool CanPaste => _canPasteEvaluator?.Invoke() ?? true;
+
+    /// <inheritdoc />
+    public bool LastWriteFailed { get; private set; }
 
     public IReadOnlyList<string> SupportedFormats => _formats;
 
-    public bool TryGetText(out string text)
+    /// <inheritdoc />
+    public async ValueTask<string?> ReadTextAsync(CancellationToken token = default)
     {
         var clipboard = _clipboardProvider();
-        if (clipboard is not null)
-        {
-            try
-            {
-                var result = clipboard.TryGetTextAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-                if (!string.IsNullOrEmpty(result))
-                {
-                    _lastText = result;
-                    text = result;
-                    return true;
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        if (!string.IsNullOrEmpty(_lastText))
-        {
-            text = _lastText;
-            return true;
-        }
-
-        text = string.Empty;
-        return false;
-    }
-
-    public void SetText(string text)
-    {
-        var clipboard = _clipboardProvider();
-        _lastText = string.IsNullOrEmpty(text) ? null : text;
-        _content = null;
         if (clipboard is null)
         {
-            return;
+            return null;
         }
 
         try
         {
-            clipboard.SetTextAsync(text).ConfigureAwait(false).GetAwaiter().GetResult();
+            var result = await clipboard.TryGetTextAsync().ConfigureAwait(false);
+            return string.IsNullOrEmpty(result) ? null : result;
         }
         catch
         {
+            return null;
         }
     }
 
-    public bool TryGetContent(out ClipboardContent content)
+    /// <inheritdoc />
+    public async ValueTask<bool> WriteTextAsync(string text, CancellationToken token = default)
     {
-        if (_content is not null)
-        {
-            content = _content;
-            return true;
-        }
-
-        if (TryGetClipboardContent(out content))
-        {
-            _content = content;
-            return true;
-        }
-
-        content = ClipboardContent.Empty();
-        return false;
-    }
-
-    public void SetContent(ClipboardContent content)
-    {
-        _content = content ?? throw new ArgumentNullException(nameof(content));
+        LastWriteFailed = false;
         var clipboard = _clipboardProvider();
         if (clipboard is null)
         {
-            return;
-        }
-
-        try
-        {
-            var dataTransfer = BuildDataTransfer(content);
-            clipboard.SetDataAsync(dataTransfer).ConfigureAwait(false).GetAwaiter().GetResult();
-        }
-        catch
-        {
-        }
-    }
-
-    private bool HasSupportedClipboardFormats()
-    {
-        var clipboard = _clipboardProvider();
-        if (clipboard is null)
-        {
+            LastWriteFailed = true;
             return false;
         }
 
         try
         {
-            var formats = clipboard.GetDataFormatsAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-            if (formats is null || formats.Count == 0)
-            {
-                return false;
-            }
+            await clipboard.SetTextAsync(text).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            LastWriteFailed = true;
+            return false;
+        }
+    }
 
-            foreach (var format in formats)
+    /// <inheritdoc />
+    public async ValueTask<ClipboardContent?> ReadContentAsync(CancellationToken token = default)
+    {
+        var clipboard = _clipboardProvider();
+        if (clipboard is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var dataTransfer = await clipboard.TryGetDataAsync().ConfigureAwait(false);
+            if (dataTransfer is not null)
             {
-                if (format == DataFormat.Text || _formats.Contains(format.Identifier))
+                var ooxml = await TryReadOpenXmlAsync(dataTransfer).ConfigureAwait(false);
+                if (ooxml is { Length: > 0 } && TryParseOpenXml(ooxml, out var content))
                 {
-                    return true;
+                    return content;
+                }
+
+                var rtf = await TryReadStringAsync(dataTransfer, RtfFormat).ConfigureAwait(false)
+                          ?? await TryReadStringAsync(dataTransfer, RtfWindowsFormat).ConfigureAwait(false);
+                if (rtf is not null && ClipboardRtfSerializer.TryParse(rtf, out var rtfDocument))
+                {
+                    return ClipboardDocumentConverter.FromDocument(rtfDocument);
+                }
+
+                var html = await TryReadStringAsync(dataTransfer, HtmlFormat).ConfigureAwait(false)
+                           ?? await TryReadStringAsync(dataTransfer, HtmlWindowsFormat).ConfigureAwait(false);
+                if (html is not null && ClipboardHtmlSerializer.TryParse(html, out var htmlDocument))
+                {
+                    return ClipboardDocumentConverter.FromDocument(htmlDocument);
                 }
             }
         }
@@ -174,7 +145,62 @@ public sealed class AvaloniaClipboardService : IClipboardService
         {
         }
 
-        return false;
+        var text = await ReadTextAsync(token).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(text))
+        {
+            return ClipboardDocumentConverter.FromDocument(ClipboardPlainTextSerializer.ToDocument(text));
+        }
+
+        return null;
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> WriteContentAsync(ClipboardContent content, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        LastWriteFailed = false;
+        var clipboard = _clipboardProvider();
+        if (clipboard is null)
+        {
+            LastWriteFailed = true;
+            return false;
+        }
+
+        try
+        {
+            var dataTransfer = BuildDataTransfer(content);
+            await clipboard.SetDataAsync(dataTransfer).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            LastWriteFailed = true;
+            return false;
+        }
+    }
+
+    public bool TryGetText(out string text)
+    {
+        var result = ReadTextAsync().AsTask().GetAwaiter().GetResult();
+        text = result ?? string.Empty;
+        return !string.IsNullOrEmpty(result);
+    }
+
+    public void SetText(string text)
+    {
+        WriteTextAsync(text).AsTask().GetAwaiter().GetResult();
+    }
+
+    public bool TryGetContent(out ClipboardContent content)
+    {
+        var result = ReadContentAsync().AsTask().GetAwaiter().GetResult();
+        content = result ?? ClipboardContent.Empty();
+        return result is not null;
+    }
+
+    public void SetContent(ClipboardContent content)
+    {
+        WriteContentAsync(content).AsTask().GetAwaiter().GetResult();
     }
 
     private static DataTransfer BuildDataTransfer(ClipboardContent content)
@@ -215,71 +241,8 @@ public sealed class AvaloniaClipboardService : IClipboardService
         return dataTransfer;
     }
 
-    private bool TryGetClipboardContent(out ClipboardContent content)
+    private static async ValueTask<string?> TryReadStringAsync(IAsyncDataTransfer dataTransfer, DataFormat<string> format)
     {
-        var clipboard = _clipboardProvider();
-        if (clipboard is null)
-        {
-            content = ClipboardContent.Empty();
-            return false;
-        }
-
-        try
-        {
-            using var dataTransfer = clipboard.TryGetDataAsync().ConfigureAwait(false).GetAwaiter().GetResult();
-            if (dataTransfer is null)
-            {
-                content = ClipboardContent.Empty();
-                return false;
-            }
-
-            if (TryReadOpenXml(dataTransfer, out var ooxmlBytes)
-                && TryParseOpenXml(ooxmlBytes, out content))
-            {
-                _lastText = ClipboardPlainTextSerializer.ToPlainText(content);
-                return true;
-            }
-
-            if (TryReadString(dataTransfer, RtfFormat, out var rtf)
-                || TryReadString(dataTransfer, RtfWindowsFormat, out rtf))
-            {
-                if (ClipboardRtfSerializer.TryParse(rtf, out var rtfDocument))
-                {
-                    content = ClipboardDocumentConverter.FromDocument(rtfDocument);
-                    _lastText = ClipboardPlainTextSerializer.ToPlainText(content);
-                    return true;
-                }
-            }
-
-            if (TryReadString(dataTransfer, HtmlFormat, out var html)
-                || TryReadString(dataTransfer, HtmlWindowsFormat, out html))
-            {
-                if (ClipboardHtmlSerializer.TryParse(html, out var htmlDocument))
-                {
-                    content = ClipboardDocumentConverter.FromDocument(htmlDocument);
-                    _lastText = ClipboardPlainTextSerializer.ToPlainText(content);
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-        }
-
-        if (TryGetText(out var text) && !string.IsNullOrEmpty(text))
-        {
-            var document = ClipboardPlainTextSerializer.ToDocument(text);
-            content = ClipboardDocumentConverter.FromDocument(document);
-            return true;
-        }
-
-        content = ClipboardContent.Empty();
-        return false;
-    }
-
-    private static bool TryReadString(IAsyncDataTransfer dataTransfer, DataFormat<string> format, out string value)
-    {
-        value = string.Empty;
         foreach (var item in dataTransfer.Items)
         {
             if (!item.Contains(format))
@@ -287,35 +250,25 @@ public sealed class AvaloniaClipboardService : IClipboardService
                 continue;
             }
 
-            var result = item.TryGetValueAsync(format).ConfigureAwait(false).GetAwaiter().GetResult();
+            var result = await item.TryGetValueAsync(format).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(result))
             {
-                value = result;
-                return true;
+                return result;
             }
         }
 
-        return false;
+        return null;
     }
 
-    private static bool TryReadOpenXml(IAsyncDataTransfer dataTransfer, out byte[] data)
+    private static async ValueTask<byte[]?> TryReadOpenXmlAsync(IAsyncDataTransfer dataTransfer)
     {
-        if (TryReadBytes(dataTransfer, OoxmlFormat, out data))
-        {
-            return true;
-        }
-
-        if (TryReadBytes(dataTransfer, OoxmlUtiFormat, out data))
-        {
-            return true;
-        }
-
-        return TryReadBytes(dataTransfer, OoxmlWindowsFormat, out data);
+        return await TryReadBytesAsync(dataTransfer, OoxmlFormat).ConfigureAwait(false)
+               ?? await TryReadBytesAsync(dataTransfer, OoxmlUtiFormat).ConfigureAwait(false)
+               ?? await TryReadBytesAsync(dataTransfer, OoxmlWindowsFormat).ConfigureAwait(false);
     }
 
-    private static bool TryReadBytes(IAsyncDataTransfer dataTransfer, DataFormat<byte[]> format, out byte[] data)
+    private static async ValueTask<byte[]?> TryReadBytesAsync(IAsyncDataTransfer dataTransfer, DataFormat<byte[]> format)
     {
-        data = Array.Empty<byte>();
         foreach (var item in dataTransfer.Items)
         {
             if (!item.Contains(format))
@@ -323,15 +276,14 @@ public sealed class AvaloniaClipboardService : IClipboardService
                 continue;
             }
 
-            var result = item.TryGetValueAsync(format).ConfigureAwait(false).GetAwaiter().GetResult();
+            var result = await item.TryGetValueAsync(format).ConfigureAwait(false);
             if (result is { Length: > 0 })
             {
-                data = result;
-                return true;
+                return result;
             }
         }
 
-        return false;
+        return null;
     }
 
     private static byte[]? TryBuildOpenXml(Document document)

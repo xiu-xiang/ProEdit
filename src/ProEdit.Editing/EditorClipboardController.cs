@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+﻿﻿﻿using System.Globalization;
 using System.Text;
 using ProEdit.Documents;
 
@@ -16,15 +16,18 @@ public sealed class EditorClipboardController
     private readonly IEditorMutableSession _session;
     private readonly IClipboardService _clipboard;
     private readonly ITableSelectionSnapshotProvider? _tableSelectionProvider;
+    private readonly IEditorDocumentState? _documentState;
 
     public EditorClipboardController(
         IEditorMutableSession session,
         IClipboardService clipboard,
-        ITableSelectionSnapshotProvider? tableSelectionProvider = null)
+        ITableSelectionSnapshotProvider? tableSelectionProvider = null,
+        IEditorDocumentState? documentState = null)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _clipboard = clipboard ?? throw new ArgumentNullException(nameof(clipboard));
         _tableSelectionProvider = tableSelectionProvider;
+        _documentState = documentState;
     }
 
     public bool CopySelection()
@@ -42,7 +45,96 @@ public sealed class EditorClipboardController
         }
 
         _clipboard.SetContent(content);
+        // 系统写入失败时不得继续剪切删除；复制也返回失败以便入口报告。
+        if (_clipboard is IClipboardWriteResult { LastWriteFailed: true })
+        {
+            return false;
+        }
+
         return true;
+    }
+
+    /// <summary>异步复制：平台写入成功才返回 true。</summary>
+    public async ValueTask<bool> CopySelectionAsync(CancellationToken token = default)
+    {
+        var content = BuildClipboardContent();
+        if (content is null || content.Kind == ClipboardContentKind.None)
+        {
+            return false;
+        }
+
+        if (_clipboard is IPlatformClipboard platform)
+        {
+            var text = BuildPlainText(content);
+            if (!string.IsNullOrEmpty(text)
+                && !await platform.WriteTextAsync(text, token).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            return await platform.WriteContentAsync(content, token).ConfigureAwait(false);
+        }
+
+        return CopySelection();
+    }
+
+    /// <summary>从平台异步读取结构化内容；失败返回 null。</summary>
+    public async ValueTask<ClipboardContent?> ReadClipboardContentAsync(CancellationToken token = default)
+    {
+        if (_clipboard is IPlatformClipboard platform)
+        {
+            return await platform.ReadContentAsync(token).ConfigureAwait(false);
+        }
+
+        return _clipboard.TryGetContent(out var content) ? content : null;
+    }
+
+    /// <summary>
+    /// 准备剪切：写入剪贴板后校验文档内容状态未变化，返回待执行的删除命令。
+    /// 写入失败或期间发生编辑时返回失败且不删除。
+    /// </summary>
+    public async ValueTask<EditorAsyncCommandResult> PrepareCutAsync(CancellationToken token = default)
+    {
+        var stateId = _documentState?.ContentStateId;
+        if (!await CopySelectionAsync(token).ConfigureAwait(false))
+        {
+            return new EditorAsyncCommandResult(false, null);
+        }
+
+        if (_documentState is not null && _documentState.ContentStateId != stateId)
+        {
+            return new EditorAsyncCommandResult(false, null);
+        }
+
+        return new EditorAsyncCommandResult(true, new DeleteClipboardSelectionCommand(_session));
+    }
+
+    /// <summary>
+    /// 准备粘贴：异步读取后校验文档状态与选区未变化，返回待执行的粘贴命令。
+    /// </summary>
+    public async ValueTask<EditorAsyncCommandResult> PreparePasteAsync(
+        ClipboardPasteMode mode,
+        CancellationToken token = default)
+    {
+        var stateId = _documentState?.ContentStateId;
+        var selection = _session.Selection;
+        var content = await ReadClipboardContentAsync(token).ConfigureAwait(false);
+        if (content is null)
+        {
+            return new EditorAsyncCommandResult(false, null);
+        }
+
+        if (_documentState is not null && _documentState.ContentStateId != stateId)
+        {
+            return new EditorAsyncCommandResult(false, null);
+        }
+
+        if (!_session.Selection.Equals(selection))
+        {
+            return new EditorAsyncCommandResult(false, null);
+        }
+
+        return new EditorAsyncCommandResult(true, new PasteClipboardContentCommand(content, mode));
     }
 
     public bool TryBuildSelectionContent(out ClipboardContent content)

@@ -75,6 +75,38 @@
     </UserControl.DataTemplates>
     <Grid Background="{DynamicResource RibbonSurfaceBrush}">
         <DockPanel>
+            <!-- 单一“文档”顶层菜单；菜单项由 WordDocumentMenuViewModel 提供，不在代码中构造控件。 -->
+            <Menu x:Name="DocumentMenu"
+                  DockPanel.Dock="Top"
+                  Background="{DynamicResource RibbonSurfaceBrush}"
+                  BorderBrush="#D0D4DB"
+                  BorderThickness="0,0,0,1">
+                <Menu.Styles>
+                    <Style Selector="MenuItem"
+                           x:DataType="local:WordMenuItemViewModel">
+                        <Setter Property="Command" Value="{Binding Command}" />
+                        <Setter Property="IsEnabled" Value="{Binding IsEnabled}" />
+                        <Setter Property="ToolTip.Tip" Value="{Binding DisabledReason}" />
+                    </Style>
+                </Menu.Styles>
+                <Menu.ItemTemplate>
+                    <TreeDataTemplate DataType="local:WordMenuItemViewModel"
+                                      ItemsSource="{Binding Children}">
+                        <StackPanel Orientation="Horizontal"
+                                    Spacing="4">
+                            <TextBlock Text="{Binding Title}" />
+                            <TextBlock Text="●"
+                                       FontSize="10"
+                                       VerticalAlignment="Center"
+                                       IsVisible="{Binding IsChecked}" />
+                            <TextBlock Text="—"
+                                       FontSize="10"
+                                       VerticalAlignment="Center"
+                                       IsVisible="{Binding IsMixed}" />
+                        </StackPanel>
+                    </TreeDataTemplate>
+                </Menu.ItemTemplate>
+            </Menu>
             <ribbonControls:RibbonControl x:Name="Ribbon" DockPanel.Dock="Top" />
             <Border x:Name="StatusBar"
                     DockPanel.Dock="Bottom"

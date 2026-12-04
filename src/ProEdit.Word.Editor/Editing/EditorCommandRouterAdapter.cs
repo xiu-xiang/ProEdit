@@ -2,9 +2,10 @@ using ProEdit.Editing;
 
 namespace ProEdit.Word.Editor.Editing;
 
-public sealed class EditorCommandRouterAdapter : IEditorCommandRouter
+public sealed class EditorCommandRouterAdapter : IEditorCommandRouter, IEditorAsyncCommandRouter
 {
     private readonly Dictionary<string, CommandBinding> _bindings = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, AsyncCommandBinding> _asyncBindings = new(StringComparer.OrdinalIgnoreCase);
     private readonly EditorCommandDispatcher _dispatcher;
     private readonly IEditorMutableSession _session;
     private readonly IEditorCommandObserver? _observer;
@@ -75,14 +76,23 @@ public sealed class EditorCommandRouterAdapter : IEditorCommandRouter
         Register(commandId, payload => new EditorPayloadCommand(payload, execute, isUndoable), canExecute);
     }
 
-    public bool CanExecute(string commandId, object? payload = null, RibbonContextSnapshot? context = null)
+    public void RegisterAsyncAction(
+        string commandId,
+        Func<object?, CancellationToken, ValueTask<EditorAsyncCommandResult>> prepare,
+        Func<RibbonContextSnapshot?, object?, bool>? canExecute = null)
     {
         if (string.IsNullOrWhiteSpace(commandId))
         {
-            return false;
+            throw new ArgumentException("Command id is required.", nameof(commandId));
         }
 
-        if (!_bindings.TryGetValue(commandId, out var binding))
+        ArgumentNullException.ThrowIfNull(prepare);
+        _asyncBindings[commandId] = new AsyncCommandBinding(prepare, canExecute);
+    }
+
+    public bool CanExecute(string commandId, object? payload = null, RibbonContextSnapshot? context = null)
+    {
+        if (string.IsNullOrWhiteSpace(commandId))
         {
             return false;
         }
@@ -92,29 +102,64 @@ public sealed class EditorCommandRouterAdapter : IEditorCommandRouter
             return false;
         }
 
+        if (_asyncBindings.TryGetValue(commandId, out var asyncBinding))
+        {
+            return asyncBinding.CanExecute?.Invoke(context, payload) ?? true;
+        }
+
+        if (!_bindings.TryGetValue(commandId, out var binding))
+        {
+            return false;
+        }
+
         return binding.CanExecute?.Invoke(context, payload) ?? true;
     }
 
-    public ValueTask<bool> ExecuteAsync(string commandId, object? payload = null, RibbonContextSnapshot? context = null, bool recordHistory = true)
+    public async ValueTask<bool> ExecuteAsync(string commandId, object? payload = null, RibbonContextSnapshot? context = null, bool recordHistory = true)
     {
         if (!CanExecute(commandId, payload, context))
         {
-            return ValueTask.FromResult(false);
+            return false;
+        }
+
+        if (_asyncBindings.TryGetValue(commandId, out var asyncBinding))
+        {
+            EditorAsyncCommandResult result;
+            try
+            {
+                result = await asyncBinding.Prepare(payload, CancellationToken.None).ConfigureAwait(true);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (result.FollowUp is not null)
+            {
+                _dispatcher.Dispatch(result.FollowUp, _session, recordHistory);
+                _observer?.OnCommandExecuted(commandId, payload, recordHistory);
+            }
+
+            return result.Succeeded;
         }
 
         var binding = _bindings[commandId];
         var command = binding.Factory(payload);
         if (command is null)
         {
-            return ValueTask.FromResult(false);
+            return false;
         }
 
         _dispatcher.Dispatch(command, _session, recordHistory);
         _observer?.OnCommandExecuted(commandId, payload, recordHistory);
-        return ValueTask.FromResult(true);
+        return true;
     }
 
     private readonly record struct CommandBinding(
         Func<object?, IEditorCommand?> Factory,
+        Func<RibbonContextSnapshot?, object?, bool>? CanExecute);
+
+    private readonly record struct AsyncCommandBinding(
+        Func<object?, CancellationToken, ValueTask<EditorAsyncCommandResult>> Prepare,
         Func<RibbonContextSnapshot?, object?, bool>? CanExecute);
 }

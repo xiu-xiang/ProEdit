@@ -35,7 +35,8 @@ public static class EditorHomeServiceRegistry
         var formatPainter = new EditorFormatPainter(session, new EditorTextFormattingApplier(session, textNormalizer), formattingState);
         var undoRedoService = new EditorCommandHistory(session);
         var historySnapshotService = new EditorHistorySnapshotService(session, undoRedoService);
-        var findReplaceService = new EditorFindReplaceService(session);
+        // 传入文档状态，使查找替换查询可携带并校验 Revision，避免过期结果覆盖当前文档。
+        var findReplaceService = new EditorFindReplaceService(session, undoRedoService);
         var selectionTextService = new EditorSelectionTextServiceAdapter(session);
         var vbaHost = new WordVbaHost(session, selectionTextService, documentFactory: documentFactory);
         var vbaRuntime = new VbaRuntime(vbaHost);
@@ -83,12 +84,17 @@ public static class EditorHomeServiceRegistry
         services.Register<ITextContainerNormalizer>(textNormalizer);
         services.Register<IEditorHistorySnapshotService>(historySnapshotService);
         services.Register<IUndoRedoService>(undoRedoService);
+        services.Register<IEditorDocumentState>(undoRedoService);
         services.Register<IFindReplaceService>(findReplaceService);
+        // 插入图片前统一做格式与像素预算检查，避免损坏或超大媒体进入模型。
+        services.Register<IImageAssetInspector>(new ImageAssetInspector());
         services.Register<ISelectionTextService>(selectionTextService);
         services.Register<IVbaRuntime>(vbaRuntime);
         services.Register<IMacroEngine>(macroEngine);
         services.Register<IEditorCommandObserver>(macroEngine);
-        if (viewOptionsService is not null)
+        // 宿主（如 WordEditorControl）可能已注册带 UI 的视图选项服务；
+        // 文档重新加载时保留已有实现，避免标尺/导航窗格命令只改状态而不更新界面。
+        if (viewOptionsService is not null && !services.TryGet<IEditorViewOptionsService>(out _))
         {
             services.Register<IEditorViewOptionsService>(viewOptionsService);
         }

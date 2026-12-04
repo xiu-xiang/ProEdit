@@ -1,0 +1,10 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:word="clr-namespace:ProEdit.Word.Avalonia;assembly=ProEdit.Word.Avalonia"
+        x:Class="ProEdit.Word.Avalonia.Verification.Sample.VerificationWindow"
+        Width="1280"
+        Height="840"
+        Title="ProEdit Word 功能验证">
+    <!-- 使用正式编辑器控件手工验证 Word 功能。 -->
+    <word:WordEditorControl x:Name="EditorControl" />
+</Window>

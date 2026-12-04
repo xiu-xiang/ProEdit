@@ -133,9 +133,14 @@ public sealed class SkiaPrintService : IPrintService
             return PrintJobResult.Failed("No output path specified for PDF.");
         }
 
-        var tempPath = string.IsNullOrWhiteSpace(outputPath)
-            ? Path.Combine(Path.GetTempPath(), $"proedit-print-{Guid.NewGuid():N}.pdf")
-            : outputPath!;
+        var isPdf = settings.OutputKind == PrintOutputKind.Pdf;
+        var finalPath = isPdf ? outputPath : null;
+        // PDF 先写同目录临时文件，成功后替换正式文件；取消或渲染失败不留下半文件。
+        var tempPath = isPdf
+            ? BuildTempPath(outputPath!)
+            : string.IsNullOrWhiteSpace(outputPath)
+                ? Path.Combine(Path.GetTempPath(), $"proedit-print-{Guid.NewGuid():N}.pdf")
+                : outputPath!;
 
         var renderer = new SkiaDocumentRenderer
         {
@@ -148,12 +153,27 @@ public sealed class SkiaPrintService : IPrintService
         }
         catch (Exception ex)
         {
+            if (isPdf)
+            {
+                TryDeleteFile(tempPath);
+            }
+
             return PrintJobResult.Failed($"Failed to render print output: {ex.Message}");
         }
 
-        if (settings.OutputKind == PrintOutputKind.Pdf)
+        if (isPdf)
         {
-            return PrintJobResult.Success(tempPath);
+            try
+            {
+                File.Move(tempPath, finalPath!, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                TryDeleteFile(tempPath);
+                return PrintJobResult.Failed($"Failed to finalize PDF output: {ex.Message}");
+            }
+
+            return PrintJobResult.Success(finalPath!);
         }
 
         var printResult = _printTransport.SendToPrinterAsync(tempPath, settings, cancellationToken)
@@ -407,6 +427,19 @@ public sealed class SkiaPrintService : IPrintService
         }
 
         return scale;
+    }
+
+    private static string BuildTempPath(string outputPath)
+    {
+        var fullPath = Path.GetFullPath(outputPath);
+        var directory = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            directory = Directory.GetCurrentDirectory();
+        }
+
+        Directory.CreateDirectory(directory);
+        return Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
     }
 
     private static void TryDeleteFile(string path)

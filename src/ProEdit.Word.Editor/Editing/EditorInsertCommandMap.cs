@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+﻿﻿﻿using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
 using ProEdit.Documents;
@@ -35,6 +35,9 @@ public sealed class EditorInsertCommandMap
     private readonly EditorServices _services;
     private int _bookmarkCounter;
     private int _contentControlCounter;
+
+    /// <summary>最近一次图片插入被拒绝的原因；成功或非图片命令时为空。</summary>
+    public string? LastImageInsertError { get; private set; }
 
     public EditorInsertCommandMap(EditorCommandRouterAdapter router, IEditorMutableSession session, EditorServices services)
     {
@@ -266,9 +269,15 @@ public sealed class EditorInsertCommandMap
 
     private void InsertPicture(object? payload)
     {
+        LastImageInsertError = null;
         if (payload is EditorImageInsertRequest request)
         {
-            var image = CreateImageInline(request, DefaultImageWidth, DefaultImageHeight);
+            if (!TryPrepareImageRequest(request, out var prepared))
+            {
+                return;
+            }
+
+            var image = CreateImageInline(prepared, DefaultImageWidth, DefaultImageHeight);
             _session.InsertInline(image);
             return;
         }
@@ -399,9 +408,15 @@ public sealed class EditorInsertCommandMap
 
     private void InsertScreenshot(object? payload)
     {
+        LastImageInsertError = null;
         if (payload is EditorImageInsertRequest request)
         {
-            var image = CreateImageInline(request, DefaultImageWidth, DefaultImageHeight);
+            if (!TryPrepareImageRequest(request, out var prepared))
+            {
+                return;
+            }
+
+            var image = CreateImageInline(prepared, DefaultImageWidth, DefaultImageHeight);
             image.EmbeddedObject = new EmbeddedObjectInfo
             {
                 ProgId = "Screenshot",
@@ -744,6 +759,17 @@ public sealed class EditorInsertCommandMap
 
     private void UpdateHeaderFooter(HeaderFooter target, EditorHeaderFooterUpdateRequest request)
     {
+        // 指定节时先取消链接：在命令事务内深复制前一节内容到当前节，撤销可一次还原。
+        if (request.TargetSectionIndex is int sectionIndex)
+        {
+            target = HeaderFooterStoryService.EnsureOwned(
+                _session.Document,
+                sectionIndex,
+                request.Variant,
+                request.IsFooter,
+                out _);
+        }
+
         target.Blocks.Clear();
         foreach (var block in request.Blocks)
         {
@@ -916,6 +942,36 @@ public sealed class EditorInsertCommandMap
         }
 
         return new ShapeInline(width, DefaultSignatureLineHeight, properties, null, "Signature Line");
+    }
+
+    /// <summary>写入模型前解码校验图片头与像素预算；空数据保留为占位资源。</summary>
+    private bool TryPrepareImageRequest(EditorImageInsertRequest request, out EditorImageInsertRequest prepared)
+    {
+        prepared = request;
+        if (request.Data is not { Length: > 0 })
+        {
+            return true;
+        }
+
+        if (!_services.TryGet<IImageAssetInspector>(out var inspector))
+        {
+            return true;
+        }
+
+        var inspection = inspector.Inspect(request.Data, request.ContentType);
+        if (!inspection.IsValid)
+        {
+            LastImageInsertError = inspection.Error;
+            return false;
+        }
+
+        prepared = request with
+        {
+            ContentType = string.IsNullOrWhiteSpace(inspection.ContentType)
+                ? request.ContentType
+                : inspection.ContentType
+        };
+        return true;
     }
 
     private static ImageInline CreateImageInline(EditorImageInsertRequest request, float defaultWidth, float defaultHeight)

@@ -6,6 +6,12 @@ namespace ProEdit.Printing.System;
 
 public sealed class SystemPrintService : IPrinterDiscovery, IPrintTransport
 {
+    private readonly CupsPrintTransport _cups;
+
+    public SystemPrintService(IProcessRunner? processRunner = null)
+    {
+        _cups = new CupsPrintTransport(processRunner ?? new ProcessRunner());
+    }
     public ValueTask<IReadOnlyList<PrinterInfo>> GetPrintersAsync(CancellationToken cancellationToken = default)
     {
         return new ValueTask<IReadOnlyList<PrinterInfo>>(Task.Run(() => ResolvePrinters(cancellationToken), cancellationToken));
@@ -126,7 +132,7 @@ public sealed class SystemPrintService : IPrinterDiscovery, IPrintTransport
         return string.IsNullOrWhiteSpace(name) ? null : new PrinterInfo(name, true);
     }
 
-    private static PrintJobResult SendToPrinter(string pdfPath, PrintSettings settings, CancellationToken cancellationToken)
+    private PrintJobResult SendToPrinter(string pdfPath, PrintSettings settings, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (OperatingSystem.IsWindows())
@@ -172,50 +178,11 @@ public sealed class SystemPrintService : IPrinterDiscovery, IPrintTransport
         }
     }
 
-    private static PrintJobResult SendToUnixPrinter(string pdfPath, PrintSettings settings, CancellationToken cancellationToken)
+    private PrintJobResult SendToUnixPrinter(string pdfPath, PrintSettings settings, CancellationToken cancellationToken)
     {
-        var args = new List<string>();
-        if (!string.IsNullOrWhiteSpace(settings.PrinterName))
-        {
-            args.Add("-d");
-            args.Add(settings.PrinterName!);
-        }
-
-        if (settings.Copies > 1)
-        {
-            args.Add("-n");
-            args.Add(settings.Copies.ToString(CultureInfo.InvariantCulture));
-        }
-
-        switch (settings.Duplex)
-        {
-            case PrintDuplexMode.TwoSidedLongEdge:
-                args.Add("-o");
-                args.Add("sides=two-sided-long-edge");
-                break;
-            case PrintDuplexMode.TwoSidedShortEdge:
-                args.Add("-o");
-                args.Add("sides=two-sided-short-edge");
-                break;
-            case PrintDuplexMode.OneSided:
-                args.Add("-o");
-                args.Add("sides=one-sided");
-                break;
-        }
-
-        if (settings.ColorMode == PrintColorMode.Grayscale)
-        {
-            args.Add("-o");
-            args.Add("ColorModel=Gray");
-        }
-
-        args.Add(pdfPath);
-
-        cancellationToken.ThrowIfCancellationRequested();
-        var output = RunProcess("lp", args.ToArray());
-        return string.IsNullOrWhiteSpace(output)
-            ? PrintJobResult.Failed("No response from printing subsystem.")
-            : PrintJobResult.Success();
+        var normalized = settings.Clone();
+        normalized.Normalize();
+        return _cups.SendToPrinterAsync(pdfPath, normalized, cancellationToken).AsTask().GetAwaiter().GetResult();
     }
 
     private static string RunProcess(string fileName, params string[] arguments)

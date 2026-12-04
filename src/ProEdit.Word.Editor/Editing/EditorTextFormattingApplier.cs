@@ -65,6 +65,14 @@ internal sealed class EditorTextFormattingApplier
 
     private bool ApplyToCaret(TextPosition caret, Action<TextStyleProperties> apply, bool clearFormatting)
     {
+        // 空选区格式化只记录待定输入属性，不改变已有文字。
+        if (_session is IEditorTypingStyleSession typing
+            && caret.ParagraphIndex == _session.Caret.ParagraphIndex
+            && caret.Offset == _session.Caret.Offset)
+        {
+            return typing.ApplyTypingStyle(clearFormatting ? static style => ClearStyle(style) : apply);
+        }
+
         var paragraphCount = _session.GetParagraphCountFast();
         var paragraphIndex = Math.Clamp(caret.ParagraphIndex, 0, paragraphCount - 1);
         var paragraph = _session.GetParagraphFast(paragraphIndex);
@@ -238,9 +246,53 @@ internal sealed class EditorTextFormattingApplier
         {
             paragraph.Inlines.Clear();
             paragraph.Inlines.AddRange(newInlines);
+            MergeAdjacentRuns(paragraph);
         }
 
         return changed;
+    }
+
+    /// <summary>合并相邻且样式等价的 run，避免格式化产生碎片。</summary>
+    private static void MergeAdjacentRuns(ParagraphBlock paragraph)
+    {
+        if (paragraph.Inlines.Count < 2)
+        {
+            return;
+        }
+
+        var merged = new List<Inline>(paragraph.Inlines.Count);
+        foreach (var inline in paragraph.Inlines)
+        {
+            if (inline is RunInline current
+                && merged.Count > 0
+                && merged[^1] is RunInline previous
+                && string.Equals(previous.StyleId, current.StyleId, StringComparison.Ordinal)
+                && AreStylesEquivalent(previous.Style, current.Style))
+            {
+                previous.Text.Append(current.Text);
+                continue;
+            }
+
+            merged.Add(inline);
+        }
+
+        if (merged.Count == paragraph.Inlines.Count)
+        {
+            return;
+        }
+
+        paragraph.Inlines.Clear();
+        paragraph.Inlines.AddRange(merged);
+    }
+
+    private static bool AreStylesEquivalent(TextStyleProperties? left, TextStyleProperties? right)
+    {
+        if (left is null)
+        {
+            return right is null;
+        }
+
+        return right is not null && left.IsEquivalentTo(right);
     }
 
     private void EnsureParagraphInlines(ParagraphBlock paragraph)

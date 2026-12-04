@@ -8,7 +8,7 @@ using ProEdit.Editing;
 
 namespace ProEdit.Word.Editor;
 
-public sealed class EditorController : IEditorMutableSession, IEditorTableSelectionSession, IEditorWordNavigationSession, IEditorBatchEdit, IEditorDirectTextEdit, IContentControlInteractionSession, IEditorLayoutRefreshService, IProofingSpanProviderHost, IEditorChangeInfo
+public sealed class EditorController : IEditorMutableSession, IEditorTableSelectionSession, IEditorWordNavigationSession, IEditorBatchEdit, IEditorDirectTextEdit, IContentControlInteractionSession, IEditorLayoutRefreshService, IProofingSpanProviderHost, IEditorChangeInfo, IEditorTypingStyleSession
 {
     private readonly EditorLayoutService _layoutService;
     private readonly EditorSelectionService _selectionService;
@@ -16,6 +16,11 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
     private bool _pendingReflow;
     private bool _pendingFullReflow;
     private int? _pendingDirtyParagraphIndex;
+    // 空选区格式化产生的待定输入属性，只作用于随后输入的文字。
+    private TextStyleProperties? _pendingTypingStyle;
+    private string? _pendingTypingStyleId;
+    private TextPosition? _pendingTypingPosition;
+    private bool _suppressPendingStyleReset;
 
     public Document Document { get; }
     public LayoutSettings LayoutSettings => _layoutService.Settings;
@@ -100,16 +105,241 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         DeleteSelectionIfAny();
 
         var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
+        var applyPendingStyle = TryResolvePendingTypingStyle(out var pendingStyle, out var pendingStyleId);
         if (Document.TrackChangesEnabled)
         {
             InsertTextWithRevision(paragraph, Caret.Offset, text);
+        }
+        else if (applyPendingStyle)
+        {
+            InsertTextAtPositionWithStyle(paragraph, Caret.Offset, text, pendingStyle!, pendingStyleId);
         }
         else
         {
             InsertTextAtPosition(paragraph, Caret.Offset, text);
         }
-        _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, Caret.Offset + text.Length), false);
+
+        _suppressPendingStyleReset = true;
+        try
+        {
+            _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, Caret.Offset + text.Length), false);
+        }
+        finally
+        {
+            _suppressPendingStyleReset = false;
+        }
+
+        if (applyPendingStyle)
+        {
+            // 连续输入沿用同一待定属性，仅更新插入点。
+            _pendingTypingPosition = Caret;
+        }
+
         Reflow(dirtyParagraphIndex);
+    }
+
+    /// <inheritdoc />
+    public TextStyleProperties? PendingTypingStyle => _pendingTypingStyle;
+
+    /// <inheritdoc />
+    public bool ApplyTypingStyle(Action<TextStyleProperties> apply)
+    {
+        ArgumentNullException.ThrowIfNull(apply);
+        var paragraphCount = this.GetParagraphCountFast();
+        if (paragraphCount <= 0)
+        {
+            return false;
+        }
+
+        var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
+        var (baseStyle, baseStyleId) = ResolveRunStyleAt(paragraph, Caret.Offset);
+        var style = baseStyle?.Clone() ?? CloneDefaultTextStyle();
+        apply(style);
+        _pendingTypingStyle = style;
+        _pendingTypingStyleId = baseStyleId;
+        _pendingTypingPosition = Caret;
+
+        // 空选区格式化不改变内容与撤销栈，但需要刷新格式状态订阅者。
+        LastChangeKind = EditorChangeKind.Selection;
+        OnChanged();
+        return true;
+    }
+
+    /// <inheritdoc />
+    public void ClearTypingStyle()
+    {
+        _pendingTypingStyle = null;
+        _pendingTypingStyleId = null;
+        _pendingTypingPosition = null;
+    }
+
+    private bool TryResolvePendingTypingStyle(out TextStyleProperties? style, out string? styleId)
+    {
+        style = null;
+        styleId = null;
+        if (_pendingTypingStyle is not { } pending
+            || _pendingTypingPosition is not { } position
+            || position.ParagraphIndex != Caret.ParagraphIndex
+            || position.Offset != Caret.Offset)
+        {
+            return false;
+        }
+
+        style = pending;
+        styleId = _pendingTypingStyleId;
+        return true;
+    }
+
+    /// <summary>把文档默认文字样式转换为可修改的属性副本。</summary>
+    private TextStyleProperties CloneDefaultTextStyle()
+    {
+        var source = Document.DefaultTextStyle;
+        return new TextStyleProperties
+        {
+            FontFamily = source.FontFamily,
+            FontFamilyAscii = source.FontFamilyAscii,
+            FontFamilyHighAnsi = source.FontFamilyHighAnsi,
+            FontFamilyEastAsia = source.FontFamilyEastAsia,
+            FontFamilyComplexScript = source.FontFamilyComplexScript,
+            FontSize = source.FontSize,
+            FontWeight = source.FontWeight,
+            FontStyle = source.FontStyle,
+            Color = source.Color,
+            VerticalPosition = source.VerticalPosition,
+            BaselineOffset = source.BaselineOffset,
+            LetterSpacing = source.LetterSpacing,
+            HorizontalScale = source.HorizontalScale,
+            Caps = source.Caps,
+            SmallCaps = source.SmallCaps,
+            Underline = source.Underline,
+            UnderlineStyle = source.UnderlineStyle,
+            UnderlineColor = source.UnderlineColor,
+            Strikethrough = source.Strikethrough,
+            HighlightColor = source.HighlightColor,
+            Hidden = source.Hidden
+        };
+    }
+
+    private static (TextStyleProperties? Style, string? StyleId) ResolveRunStyleAt(ParagraphBlock paragraph, int offset)
+    {
+        if (paragraph.Inlines.Count == 0)
+        {
+            return (null, null);
+        }
+
+        var position = 0;
+        RunInline? lastRun = null;
+        foreach (var inline in paragraph.Inlines)
+        {
+            var length = DocumentEditHelpers.GetInlineLength(inline);
+            if (inline is RunInline run)
+            {
+                if (offset >= position && offset <= position + length)
+                {
+                    return (run.Style, run.StyleId);
+                }
+
+                lastRun = run;
+            }
+
+            position += length;
+        }
+
+        return lastRun is null ? (null, null) : (lastRun.Style, lastRun.StyleId);
+    }
+
+    private void InsertTextAtPositionWithStyle(
+        ParagraphBlock paragraph,
+        int offset,
+        string text,
+        TextStyleProperties style,
+        string? styleId)
+    {
+        EnsureParagraphInlines(paragraph);
+        ShiftFloatingAnchorsOnInsert(paragraph, offset, text.Length);
+        if (paragraph.Inlines.Count == 0)
+        {
+            paragraph.Inlines.Add(new RunInline(text, style.Clone()) { StyleId = styleId });
+            UpdateParagraphText(paragraph);
+            return;
+        }
+
+        var position = FindInlinePosition(paragraph, offset);
+        var inline = paragraph.Inlines[position.Index];
+        if (inline is RunInline run)
+        {
+            var insertAt = Math.Clamp(position.OffsetInInline, 0, run.Text.Length);
+            var newRun = new RunInline(text, style.Clone()) { StyleId = styleId };
+            if (insertAt <= 0)
+            {
+                paragraph.Inlines.Insert(position.Index, newRun);
+            }
+            else if (insertAt >= run.Text.Length)
+            {
+                paragraph.Inlines.Insert(position.Index + 1, newRun);
+            }
+            else
+            {
+                // 在 run 中间插入：保留左右既有文字与原样式，新文字使用待定样式。
+                var before = new RunInline(run.Text.SliceBuffer(0, insertAt), run.Style?.Clone()) { StyleId = run.StyleId };
+                var after = new RunInline(run.Text.SliceBuffer(insertAt, run.Text.Length - insertAt), run.Style?.Clone()) { StyleId = run.StyleId };
+                paragraph.Inlines.RemoveAt(position.Index);
+                paragraph.Inlines.Insert(position.Index, before);
+                paragraph.Inlines.Insert(position.Index + 1, newRun);
+                paragraph.Inlines.Insert(position.Index + 2, after);
+            }
+        }
+        else
+        {
+            var insertIndex = position.OffsetInInline <= 0 ? position.Index : position.Index + 1;
+            paragraph.Inlines.Insert(insertIndex, new RunInline(text, style.Clone()) { StyleId = styleId });
+        }
+
+        MergeAdjacentRuns(paragraph);
+        UpdateParagraphText(paragraph);
+    }
+
+    /// <summary>合并相邻且样式等价的 run，避免格式化与输入产生碎片。</summary>
+    private static void MergeAdjacentRuns(ParagraphBlock paragraph)
+    {
+        if (paragraph.Inlines.Count < 2)
+        {
+            return;
+        }
+
+        var merged = new List<Inline>(paragraph.Inlines.Count);
+        foreach (var inline in paragraph.Inlines)
+        {
+            if (inline is RunInline current
+                && merged.Count > 0
+                && merged[^1] is RunInline previous
+                && string.Equals(previous.StyleId, current.StyleId, StringComparison.Ordinal)
+                && AreStylesEquivalent(previous.Style, current.Style))
+            {
+                previous.Text.Append(current.Text);
+                continue;
+            }
+
+            merged.Add(inline);
+        }
+
+        if (merged.Count == paragraph.Inlines.Count)
+        {
+            return;
+        }
+
+        paragraph.Inlines.Clear();
+        paragraph.Inlines.AddRange(merged);
+    }
+
+    private static bool AreStylesEquivalent(TextStyleProperties? left, TextStyleProperties? right)
+    {
+        if (left is null)
+        {
+            return right is null;
+        }
+
+        return right is not null && left.IsEquivalentTo(right);
     }
 
     void IEditorMutableSession.InsertText(ReadOnlySpan<char> text)
@@ -448,8 +678,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             if (Caret.Offset > 0)
             {
                 var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
-                MarkDeletionRange(paragraph, Caret.Offset - 1, Caret.Offset);
-                _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, Caret.Offset - 1), false);
+                // 按字素边界删除，避免只删掉代理对或组合序列的一部分。
+                var start = GraphemeNavigator.PreviousBoundary(
+                    DocumentEditHelpers.GetParagraphText(paragraph),
+                    Caret.Offset);
+                MarkDeletionRange(paragraph, start, Caret.Offset);
+                _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, start), false);
                 Reflow(dirtyParagraphIndex);
                 return;
             }
@@ -467,8 +701,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         if (Caret.Offset > 0)
         {
             var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
-            DeleteRangeInParagraph(paragraph, Caret.Offset - 1, Caret.Offset);
-            _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, Caret.Offset - 1), false);
+            // 按字素边界删除，避免只删掉代理对或组合序列的一部分。
+            var start = GraphemeNavigator.PreviousBoundary(
+                DocumentEditHelpers.GetParagraphText(paragraph),
+                Caret.Offset);
+            DeleteRangeInParagraph(paragraph, start, Caret.Offset);
+            _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, start), false);
             Reflow(dirtyParagraphIndex);
             return;
         }
@@ -508,7 +746,10 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         {
             if (Caret.Offset < DocumentEditHelpers.GetParagraphLength(paragraph))
             {
-                MarkDeletionRange(paragraph, Caret.Offset, Caret.Offset + 1);
+                var end = GraphemeNavigator.NextBoundary(
+                    DocumentEditHelpers.GetParagraphText(paragraph),
+                    Caret.Offset);
+                MarkDeletionRange(paragraph, Caret.Offset, end);
                 Reflow(dirtyParagraphIndex);
             }
             else if (Caret.ParagraphIndex < this.GetParagraphCountFast() - 1)
@@ -522,7 +763,10 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
         if (Caret.Offset < DocumentEditHelpers.GetParagraphLength(paragraph))
         {
-            DeleteRangeInParagraph(paragraph, Caret.Offset, Caret.Offset + 1);
+            var end = GraphemeNavigator.NextBoundary(
+                DocumentEditHelpers.GetParagraphText(paragraph),
+                Caret.Offset);
+            DeleteRangeInParagraph(paragraph, Caret.Offset, end);
             Reflow(dirtyParagraphIndex);
             return;
         }
@@ -1542,6 +1786,116 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         paragraph.Inlines.Clear();
         paragraph.Inlines.AddRange(newInlines);
         NormalizeInlines(paragraph);
+        PruneOrphanNotes();
+    }
+
+    /// <summary>删除引用后清理无引用的脚注/尾注；修订模式下保留以便接受/拒绝。</summary>
+    private void PruneOrphanNotes()
+    {
+        if (Document.TrackChangesEnabled
+            || (Document.Footnotes.Count == 0 && Document.Endnotes.Count == 0))
+        {
+            return;
+        }
+
+        var footnoteIds = new HashSet<int>();
+        var endnoteIds = new HashSet<int>();
+        CollectNoteReferences(Document.Blocks, footnoteIds, endnoteIds);
+        CollectHeaderFooterNoteReferences(Document.Header, footnoteIds, endnoteIds);
+        CollectHeaderFooterNoteReferences(Document.Footer, footnoteIds, endnoteIds);
+        CollectHeaderFooterNoteReferences(Document.FirstHeader, footnoteIds, endnoteIds);
+        CollectHeaderFooterNoteReferences(Document.FirstFooter, footnoteIds, endnoteIds);
+        CollectHeaderFooterNoteReferences(Document.EvenHeader, footnoteIds, endnoteIds);
+        CollectHeaderFooterNoteReferences(Document.EvenFooter, footnoteIds, endnoteIds);
+        foreach (var section in Document.Sections)
+        {
+            CollectHeaderFooterNoteReferences(section.Header, footnoteIds, endnoteIds);
+            CollectHeaderFooterNoteReferences(section.Footer, footnoteIds, endnoteIds);
+            CollectHeaderFooterNoteReferences(section.FirstHeader, footnoteIds, endnoteIds);
+            CollectHeaderFooterNoteReferences(section.FirstFooter, footnoteIds, endnoteIds);
+            CollectHeaderFooterNoteReferences(section.EvenHeader, footnoteIds, endnoteIds);
+            CollectHeaderFooterNoteReferences(section.EvenFooter, footnoteIds, endnoteIds);
+        }
+
+        foreach (var definition in Document.Footnotes.Values)
+        {
+            CollectNoteReferences(definition.Blocks, footnoteIds, endnoteIds);
+        }
+
+        foreach (var definition in Document.Endnotes.Values)
+        {
+            CollectNoteReferences(definition.Blocks, footnoteIds, endnoteIds);
+        }
+
+        foreach (var id in Document.Footnotes.Keys.ToArray())
+        {
+            if (!footnoteIds.Contains(id))
+            {
+                Document.Footnotes.Remove(id);
+            }
+        }
+
+        foreach (var id in Document.Endnotes.Keys.ToArray())
+        {
+            if (!endnoteIds.Contains(id))
+            {
+                Document.Endnotes.Remove(id);
+            }
+        }
+    }
+
+    private static void CollectHeaderFooterNoteReferences(
+        HeaderFooter headerFooter,
+        HashSet<int> footnoteIds,
+        HashSet<int> endnoteIds)
+    {
+        CollectNoteReferences(headerFooter.Blocks, footnoteIds, endnoteIds);
+    }
+
+    private static void CollectNoteReferences(
+        IEnumerable<Block> blocks,
+        HashSet<int> footnoteIds,
+        HashSet<int> endnoteIds)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case ParagraphBlock paragraph:
+                    CollectNoteReferences(paragraph.Inlines, footnoteIds, endnoteIds);
+                    break;
+                case TableBlock table:
+                    foreach (var row in table.Rows)
+                    foreach (var cell in row.Cells)
+                    {
+                        CollectNoteReferences(cell.Blocks, footnoteIds, endnoteIds);
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private static void CollectNoteReferences(
+        IEnumerable<Inline> inlines,
+        HashSet<int> footnoteIds,
+        HashSet<int> endnoteIds)
+    {
+        foreach (var inline in inlines)
+        {
+            switch (inline)
+            {
+                case FootnoteReferenceInline footnote:
+                    footnoteIds.Add(footnote.Id);
+                    break;
+                case EndnoteReferenceInline endnote:
+                    endnoteIds.Add(endnote.Id);
+                    break;
+                case ShapeInline { TextBox: { } textBox }:
+                    CollectNoteReferences(textBox.Blocks, footnoteIds, endnoteIds);
+                    break;
+            }
+        }
     }
 
     private static void ShiftFloatingAnchorsOnDelete(ParagraphBlock paragraph, int start, int end)
@@ -1862,6 +2216,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
     private void OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
+        if (!_suppressPendingStyleReset)
+        {
+            // 插入点或选区变化后，之前的待定输入属性不再适用。
+            ClearTypingStyle();
+        }
+
         DirtyPages = e.DirtyPages;
         DirtyVersion++;
         LastChangeKind = EditorChangeKind.Selection;
