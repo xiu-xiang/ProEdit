@@ -23,6 +23,9 @@ public readonly record struct StorageVersion(string Value)
 /// </summary>
 public interface IDocumentStorage
 {
+    /// <summary>读取当前位置的版本；位置不存在时返回 false。</summary>
+    bool TryGetVersion(string path, out StorageVersion version);
+
     /// <summary>打开只读内容流。</summary>
     ValueTask<Stream> OpenReadAsync(DocumentLocation location, CancellationToken token);
 

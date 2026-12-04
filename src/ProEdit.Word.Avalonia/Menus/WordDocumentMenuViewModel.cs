@@ -14,6 +14,16 @@ public sealed class WordDocumentMenuViewModel
     private readonly Func<IEditorViewOptionsService?> _viewOptionsProvider;
     private readonly Func<string, object?, ValueTask>? _hostCommandExecutor;
 
+    internal WordDocumentMenuViewModel(
+        Func<IEditorCommandRouter?> routerProvider,
+        Func<RibbonContextSnapshot?> contextProvider,
+        Func<IEditorViewOptionsService?> viewOptionsProvider,
+        IReadOnlyDictionary<string, Func<Task>> hostCommands)
+        : this(routerProvider, contextProvider, viewOptionsProvider, (id, _) =>
+            hostCommands.TryGetValue(id, out var command) ? new ValueTask(command()) : ValueTask.CompletedTask)
+    {
+    }
+
     public WordDocumentMenuViewModel(
         Func<IEditorCommandRouter?> routerProvider,
         Func<RibbonContextSnapshot?> contextProvider,
@@ -174,6 +184,16 @@ public sealed class WordDocumentMenuViewModel
     {
         var router = _routerProvider();
         var context = _contextProvider();
+        // 无查询参数的查找与替换先打开面板，有参数时仍交给编辑器。
+        if (_hostCommandExecutor is not null && IsFindDialogCommand(commandId) && payload is null)
+        {
+            if (context?.IsFindAvailable == true)
+            {
+                await _hostCommandExecutor(commandId, null);
+            }
+            return;
+        }
+
         if (router is not null && router.CanExecute(commandId, payload, context))
         {
             await router.ExecuteAsync(commandId, payload, context);
@@ -191,6 +211,11 @@ public sealed class WordDocumentMenuViewModel
     private static bool IsHostCommand(string commandId)
     {
         return commandId.StartsWith("file.", StringComparison.Ordinal);
+    }
+
+    private static bool IsFindDialogCommand(string commandId)
+    {
+        return commandId is EditorHomeCommandIds.Editing.Find or EditorHomeCommandIds.Editing.Replace;
     }
 
     private void RefreshItem(
@@ -218,6 +243,10 @@ public sealed class WordDocumentMenuViewModel
         var enabled = item.AlwaysEnabled
             ? _hostCommandExecutor is not null
             : router is not null && router.CanExecute(item.CommandId, item.CommandParameter, context);
+        if (_hostCommandExecutor is not null && IsFindDialogCommand(item.CommandId) && item.CommandParameter is null)
+        {
+            enabled = context?.IsFindAvailable == true;
+        }
         var reason = enabled
             ? null
             : item.AlwaysEnabled

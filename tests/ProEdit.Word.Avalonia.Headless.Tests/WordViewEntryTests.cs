@@ -1,12 +1,15 @@
 using System.Linq;
 using System.Reactive.Linq;
+using System.Reactive.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
+using DocumentFormat.OpenXml.Packaging;
 using ProEdit.Documents;
 using ProEdit.Editing;
+using ProEdit.OpenXml;
 using Xunit;
 
 namespace ProEdit.Word.Avalonia.Headless.Tests;
@@ -17,17 +20,88 @@ namespace ProEdit.Word.Avalonia.Headless.Tests;
 public sealed class WordViewEntryTests
 {
     [AvaloniaFact]
+    public async Task DocumentMenu_SaveBlocksOverwriteWhenImportReportedUnsupportedContent()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"proedit-lossy-{Guid.NewGuid():N}.docx");
+        var (window, control, view) = CreateEditor();
+        try
+        {
+            new DocxExporter().Save(view.Document, path);
+            using (var package = WordprocessingDocument.Open(path, true))
+            {
+                // 写入当前模型不会保留的外部图像关系。
+                package.MainDocumentPart!.AddExternalRelationship(
+                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+                    new Uri("https://example.invalid/image.png"));
+            }
+            var original = await File.ReadAllBytesAsync(path);
+            await control.LoadDocumentAsync(path);
+            Assert.Empty(window.OwnedWindows);
+
+            var save = control.DocumentMenuItems.Single().Children.Single(item => item.Id == "menu.file")
+                .Children.Single(item => item.Id == "menu.file.save");
+            var pendingSave = save.Command!.Execute().ToTask();
+            Dispatcher.UIThread.RunJobs();
+            var warning = Assert.Single(window.OwnedWindows);
+            Assert.Equal("DOCX 内容可能丢失", warning.Title);
+            warning.Close();
+            await pendingSave;
+            Assert.Equal(original, await File.ReadAllBytesAsync(path));
+        }
+        finally
+        {
+            window.Close();
+            File.Delete(path);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task DocumentMenu_FindSelectsMatchAndKeepsDialogFocus()
+    {
+        var control = new WordEditorControl();
+        var window = new Window { Width = 900, Height = 700, Content = control };
+        window.Show();
+        try
+        {
+            var view = control.FindControl<DocumentView>("EditorView")!;
+            view.Focus();
+            Dispatcher.UIThread.RunJobs();
+            window.KeyTextInput("alpha beta");
+            Dispatcher.UIThread.RunJobs();
+            var find = control.DocumentMenuItems.Single().Children.Single(item => item.Id == "menu.edit")
+                .Children.Single(item => item.Id == "menu.edit.find");
+            await find.Command!.Execute();
+            Dispatcher.UIThread.RunJobs();
+
+            // 实际打开宿主拥有的面板，验证编辑器选区与面板焦点。
+            var dialog = Assert.IsType<FindReplaceDialog>(Assert.Single(window.OwnedWindows));
+            var findBox = dialog.FindControl<TextBox>("FindTextBox")!;
+            Assert.True(findBox.IsFocused);
+            dialog.ViewModel!.FindText = "beta";
+            await dialog.ViewModel.FindNextCommand.Execute();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.True(view.TryGetService<ISelectionState>(out var selectionState));
+            Assert.Equal(new TextRange(new TextPosition(0, 6), new TextPosition(0, 10)),
+                selectionState!.GetSnapshot().Selection);
+            Assert.True(findBox.IsFocused);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public void WordEditorControl_ExposesSingleDocumentMenu()
     {
         var (window, control, _) = CreateEditor();
         try
         {
-            var menu = control.FindControl<Menu>("DocumentMenu");
-            Assert.NotNull(menu);
-
-            var items = menu!.ItemsSource!.Cast<object>().ToArray();
-            Assert.Single(items);
-            var root = Assert.IsType<WordMenuItemViewModel>(items[0]);
+            Assert.Null(control.FindControl<Menu>("DocumentMenu"));
+            var host = Assert.IsType<DockPanel>(window.Content);
+            var menu = Assert.IsType<WordDocumentMenu>(host.Children[0]);
+            var root = Assert.IsType<WordMenuItemViewModel>(Assert.Single(menu.Items));
             Assert.Equal("文档", root.Title);
         }
         finally
@@ -106,12 +180,10 @@ public sealed class WordViewEntryTests
         var (window, control, _) = CreateEditor();
         try
         {
-            var menu = control.FindControl<Menu>("DocumentMenu");
             var horizontal = control.FindControl<HorizontalRuler>("HorizontalRuler");
-            Assert.NotNull(menu);
             Assert.NotNull(horizontal);
 
-            var root = Assert.IsType<WordMenuItemViewModel>(menu!.ItemsSource!.Cast<object>().Single());
+            var root = Assert.Single(control.DocumentMenuItems);
             var rulerItem = root.Children
                 .First(item => item.Id == "menu.view")
                 .Children
@@ -133,7 +205,11 @@ public sealed class WordViewEntryTests
     private static (Window Window, WordEditorControl Control, DocumentView View) CreateEditor()
     {
         var control = new WordEditorControl();
-        var window = new Window { Width = 1000, Height = 800, Content = control };
+        // 与桌面宿主一致，菜单由窗口挂载，并消费编辑器提供的菜单项。
+        var menu = new WordDocumentMenu { ItemsSource = control.DocumentMenuItems };
+        DockPanel.SetDock(menu, Dock.Top);
+        var host = new DockPanel { Children = { menu, control } };
+        var window = new Window { Width = 1000, Height = 800, Content = host };
         window.Show();
         Dispatcher.UIThread.RunJobs();
 

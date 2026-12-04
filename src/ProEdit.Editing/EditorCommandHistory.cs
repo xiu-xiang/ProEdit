@@ -36,7 +36,13 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
     /// <inheritdoc />
     public void MarkSaved()
     {
-        _savedStateId = _currentStateId;
+        MarkSaved(_currentStateId);
+    }
+
+    /// <inheritdoc />
+    public void MarkSaved(int contentStateId)
+    {
+        _savedStateId = contentStateId;
     }
 
     /// <inheritdoc />

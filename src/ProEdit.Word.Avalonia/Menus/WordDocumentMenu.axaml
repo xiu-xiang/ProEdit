@@ -1,0 +1,33 @@
+<Menu xmlns="https://github.com/avaloniaui"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:local="using:ProEdit.Word.Avalonia"
+      x:Class="ProEdit.Word.Avalonia.WordDocumentMenu"
+      Background="{DynamicResource RibbonSurfaceBrush}">
+    <!-- 由宿主选择菜单位置，编辑器只提供菜单项。 -->
+    <Menu.Styles>
+        <Style Selector="MenuItem"
+               x:DataType="local:WordMenuItemViewModel">
+            <Setter Property="Command" Value="{Binding Command}" />
+            <Setter Property="HotKey" Value="{Binding Shortcut}" />
+            <Setter Property="IsEnabled" Value="{Binding IsEnabled}" />
+            <Setter Property="ToolTip.Tip" Value="{Binding DisabledReason}" />
+        </Style>
+    </Menu.Styles>
+    <Menu.ItemTemplate>
+        <TreeDataTemplate DataType="local:WordMenuItemViewModel"
+                          ItemsSource="{Binding Children}">
+            <StackPanel Orientation="Horizontal"
+                        Spacing="4">
+                <TextBlock Text="{Binding Title}" />
+                <TextBlock Text="●"
+                           FontSize="10"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding IsChecked}" />
+                <TextBlock Text="—"
+                           FontSize="10"
+                           VerticalAlignment="Center"
+                           IsVisible="{Binding IsMixed}" />
+            </StackPanel>
+        </TreeDataTemplate>
+    </Menu.ItemTemplate>
+</Menu>

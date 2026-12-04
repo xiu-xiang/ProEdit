@@ -11,6 +11,8 @@ namespace ProEdit.Word.Editor.Storage;
 public sealed class FileDocumentStorage : IDocumentStorage
 {
     private readonly int _bufferSize;
+    // 不同窗口可能各有一个存储实例，提交检查必须在进程内共用同一同步点。
+    private static readonly object CommitGate = new();
 
     public FileDocumentStorage(int bufferSize = 64 * 1024)
     {
@@ -41,14 +43,7 @@ public sealed class FileDocumentStorage : IDocumentStorage
         var targetPath = Path.GetFullPath(location.Id);
 
         // 冲突检查：目标不存在或版本不一致都视为冲突，交由宿主选择另存为或覆盖。
-        if (expectedVersion is { } expected)
-        {
-            var actual = TryComputeVersion(targetPath);
-            if (actual is null || !string.Equals(actual.Value.Value, expected.Value, StringComparison.Ordinal))
-            {
-                throw new DocumentStorageConflictException(targetPath, expected, actual);
-            }
-        }
+        EnsureExpectedVersion(targetPath, expectedVersion);
 
         var directory = Path.GetDirectoryName(targetPath);
         if (string.IsNullOrEmpty(directory))
@@ -69,7 +64,7 @@ public sealed class FileDocumentStorage : IDocumentStorage
             FileShare.None,
             _bufferSize,
             useAsync: true);
-        return ValueTask.FromResult<IWriteSession>(new FileWriteSession(targetPath, tempPath, stream));
+        return ValueTask.FromResult<IWriteSession>(new FileWriteSession(targetPath, tempPath, stream, expectedVersion));
     }
 
     /// <summary>同步读取文件版本；文件不存在时返回 false。</summary>
@@ -98,23 +93,34 @@ public sealed class FileDocumentStorage : IDocumentStorage
         return new StorageVersion(Convert.ToHexString(hash).ToLowerInvariant());
     }
 
-    private static StorageVersion ComputeVersion(string path)
+    private static void EnsureExpectedVersion(string path, StorageVersion? expectedVersion)
     {
-        return TryComputeVersion(path) ?? throw new FileNotFoundException("文档不存在，无法计算版本。", path);
+        if (expectedVersion is not { } expected)
+        {
+            return;
+        }
+
+        var actual = TryComputeVersion(path);
+        if (actual != expected)
+        {
+            throw new DocumentStorageConflictException(path, expected, actual);
+        }
     }
 
     private sealed class FileWriteSession : IWriteSession
     {
         private readonly string _targetPath;
         private readonly string _tempPath;
+        private readonly StorageVersion? _expectedVersion;
         private FileStream? _content;
         private bool _committed;
 
-        public FileWriteSession(string targetPath, string tempPath, FileStream content)
+        public FileWriteSession(string targetPath, string tempPath, FileStream content, StorageVersion? expectedVersion)
         {
             _targetPath = targetPath;
             _tempPath = tempPath;
             _content = content;
+            _expectedVersion = expectedVersion;
         }
 
         public Stream Content => _content ?? throw new ObjectDisposedException(nameof(IWriteSession));
@@ -151,12 +157,17 @@ public sealed class FileDocumentStorage : IDocumentStorage
             }
 
             ValidateDocxPackageIfNeeded(_targetPath, _tempPath);
-            token.ThrowIfCancellationRequested();
-
-            // 同目录替换；失败时正式文件保持原样，临时文件由 DisposeAsync 清理。
-            File.Move(_tempPath, _targetPath, overwrite: true);
-            _committed = true;
-            return ComputeVersion(_targetPath);
+            var writtenVersion = TryComputeVersion(_tempPath)
+                ?? throw new InvalidDataException("临时文件不存在。");
+            lock (CommitGate)
+            {
+                // 串行提交并在替换前复核目标；返回实际写入的内容版本。
+                token.ThrowIfCancellationRequested();
+                EnsureExpectedVersion(_targetPath, _expectedVersion);
+                File.Move(_tempPath, _targetPath, overwrite: true);
+                _committed = true;
+            }
+            return writtenVersion;
         }
 
         public ValueTask DisposeAsync()

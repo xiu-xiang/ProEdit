@@ -18,6 +18,9 @@ public interface IEditorDocumentState
     /// <summary>将当前内容状态标记为已保存。</summary>
     void MarkSaved();
 
+    /// <summary>将已经写入文件的内容状态标为保存点。</summary>
+    void MarkSaved(int contentStateId);
+
     /// <summary>把当前内容视为未保存（例如打开恢复副本时）。</summary>
     void MarkDirty();
 }

@@ -6,5 +6,8 @@
         Height="840"
         Title="ProEdit Word 功能验证">
     <!-- 使用正式编辑器控件手工验证 Word 功能。 -->
-    <word:WordEditorControl x:Name="EditorControl" />
+    <DockPanel>
+        <word:WordDocumentMenu DockPanel.Dock="Top" ItemsSource="{Binding #EditorControl.DocumentMenuItems}" />
+        <word:WordEditorControl x:Name="EditorControl" />
+    </DockPanel>
 </Window>

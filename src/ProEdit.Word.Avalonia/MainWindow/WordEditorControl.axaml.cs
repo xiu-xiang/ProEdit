@@ -87,7 +87,6 @@ public partial class WordEditorControl : UserControl
     private readonly Border? _loadingOverlay;
     private readonly TextBlock? _loadingText;
     private readonly RibbonControl? _ribbon;
-    private readonly Menu? _documentMenu;
     private readonly WordDocumentMenuViewModel? _documentMenuViewModel;
     private readonly TextBlock? _statusPageText;
     private readonly Border? _pdfFixedLayoutBadge;
@@ -120,14 +119,15 @@ public partial class WordEditorControl : UserControl
     private IProofingService? _proofingService;
     private bool _proofingRefreshPending;
     private string? _currentPath;
-    private readonly FileDocumentStorage _documentStorage = new();
+    private readonly WordEditorPersistence _persistence;
     // 记录会话已知的存储版本，用于检测保存期间的外部改写。
     private string? _storageVersionPath;
     private StorageVersion? _storageVersion;
+    private string? _lossyDocxSourcePath;
+    private bool _isSaving;
     private bool _lastDirtyState;
-    private readonly FileDocumentRecoveryStore _recoveryStore = new(DocumentRecoveryPaths.DefaultRoot);
     private DocumentRecoveryCoordinator? _recoveryCoordinator;
-    private DispatcherTimer? _recoveryTimer;
+    private IDisposable? _recoveryTimer;
     private DocumentLayout? _navigationLayout;
     private Document? _navigationDocument;
     private IStyleManagerService? _styleManagerService;
@@ -216,6 +216,10 @@ public partial class WordEditorControl : UserControl
 
     public Func<Document?, Window>? WindowFactory { get; set; }
 
+    /// <summary>由宿主挂载的顶层文档菜单项。</summary>
+    public IReadOnlyList<WordMenuItemViewModel> DocumentMenuItems =>
+        _documentMenuViewModel?.Items ?? Array.Empty<WordMenuItemViewModel>();
+
     public WordEditorControl()
         : this(null, null, postScriptDocumentConversionService: null, xpsDocumentConversionService: null)
     {
@@ -230,8 +234,10 @@ public partial class WordEditorControl : UserControl
         Document? document,
         string? path,
         IPostScriptDocumentConversionService? postScriptDocumentConversionService,
-        IXpsDocumentConversionService? xpsDocumentConversionService)
+        IXpsDocumentConversionService? xpsDocumentConversionService,
+        WordEditorPersistence? persistence = null)
     {
+        _persistence = persistence ?? WordEditorPersistence.CreateLocal();
         InitializeComponent();
 
         _pdfEngine = CreatePdfEngine();
@@ -245,7 +251,6 @@ public partial class WordEditorControl : UserControl
                 pdfParser: new PdfPigParser());
 
         _ribbon = this.FindControl<RibbonControl>("Ribbon");
-        _documentMenu = this.FindControl<Menu>("DocumentMenu");
         _editorView = this.FindControl<DocumentView>("EditorView");
         _horizontalRuler = this.FindControl<HorizontalRuler>("HorizontalRuler");
         _verticalRuler = this.FindControl<VerticalRuler>("VerticalRuler");
@@ -498,11 +503,18 @@ public partial class WordEditorControl : UserControl
             () => _editorView.TryGetService<IEditorCommandRouter>(out var router) ? router : null,
             () => _editorView.TryGetService<IRibbonContextSnapshotProvider>(out var provider) ? provider.GetSnapshot() : null,
             () => _editorView.TryGetService<IEditorViewOptionsService>(out var options) ? options : null,
-            ExecuteHostMenuCommandAsync);
-        if (_documentMenu is not null)
-        {
-            _documentMenu.ItemsSource = _documentMenuViewModel.Items;
-        }
+            new Dictionary<string, Func<Task>>
+            {
+                [EditorHomeCommandIds.Editing.Find] = () => ShowFindReplaceDialogAsync(false),
+                [EditorHomeCommandIds.Editing.Replace] = () => ShowFindReplaceDialogAsync(true),
+                [WordDocumentMenuViewModel.HostCommands.New] = NewDocumentAsync,
+                [WordDocumentMenuViewModel.HostCommands.Open] = OpenDocumentAsync,
+                [WordDocumentMenuViewModel.HostCommands.Save] = SaveDocumentAsync,
+                [WordDocumentMenuViewModel.HostCommands.SaveAs] = SaveDocumentAsAsync,
+                [WordDocumentMenuViewModel.HostCommands.ExportPdf] = ExportPdfFromMenuAsync,
+                [WordDocumentMenuViewModel.HostCommands.Print] = ShowPrintDialogAsync,
+                [WordDocumentMenuViewModel.HostCommands.Close] = CloseDocumentWindowAsync
+            });
 
         var dialogService = new WordEditorDialogService(ResolveOwnerWindow);
         _editorView.RegisterService<IEditorDialogService>(dialogService);
@@ -601,6 +613,10 @@ public partial class WordEditorControl : UserControl
     {
         base.OnAttachedToVisualTree(e);
         _isAttachedToVisualTree = true;
+        if (_ownerWindow is not null)
+        {
+            EnsureRecoveryTimer();
+        }
 
         if (!string.IsNullOrWhiteSpace(_pendingOpenPath))
         {
@@ -608,6 +624,13 @@ public partial class WordEditorControl : UserControl
             _pendingOpenPath = null;
             _ = LoadDocumentAsync(pending);
         }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _isAttachedToVisualTree = false;
+        StopRecoveryTimer();
+        base.OnDetachedFromVisualTree(e);
     }
 
     private void ApplyInitialDocument(Document? document, string? path, bool markSaved = true)
@@ -618,6 +641,7 @@ public partial class WordEditorControl : UserControl
         }
 
         _pendingOpenPath = null;
+        _lossyDocxSourcePath = null;
         if (document is not null)
         {
             _editorView.LoadDocument(document);
@@ -765,9 +789,12 @@ public partial class WordEditorControl : UserControl
             return;
         }
 
-        _recoveryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
-        _recoveryTimer.Tick += OnRecoveryTimerTick;
-        _recoveryTimer.Start();
+        // 在 UI 调度器读取编辑快照，脱离视觉树时释放周期任务。
+        _recoveryTimer = DispatcherTimer.Run(() =>
+        {
+            _ = CaptureRecoveryIfDirtyAsync();
+            return true;
+        }, TimeSpan.FromSeconds(30));
     }
 
     private void StopRecoveryTimer()
@@ -777,12 +804,11 @@ public partial class WordEditorControl : UserControl
             return;
         }
 
-        _recoveryTimer.Stop();
-        _recoveryTimer.Tick -= OnRecoveryTimerTick;
+        _recoveryTimer.Dispose();
         _recoveryTimer = null;
     }
 
-    private async void OnRecoveryTimerTick(object? sender, EventArgs e)
+    private async Task CaptureRecoveryIfDirtyAsync()
     {
         try
         {
@@ -815,7 +841,7 @@ public partial class WordEditorControl : UserControl
     {
         _recoveryCoordinator?.Dispose();
         _recoveryCoordinator = new DocumentRecoveryCoordinator(
-            _recoveryStore,
+            _persistence.Recovery,
             Guid.NewGuid(),
             path,
             _storageVersion?.Value,
@@ -871,13 +897,13 @@ public partial class WordEditorControl : UserControl
 
         try
         {
-            var entry = await _recoveryStore.FindLatestValidAsync(token).ConfigureAwait(true);
+            var entry = await _persistence.Recovery.FindLatestValidAsync(token).ConfigureAwait(true);
             if (entry is null)
             {
                 return false;
             }
 
-            var content = await _recoveryStore.ReadContentAsync(entry, token).ConfigureAwait(true);
+            var content = await _persistence.Recovery.ReadContentAsync(entry, token).ConfigureAwait(true);
             if (content is null)
             {
                 return false;
@@ -1226,12 +1252,13 @@ public partial class WordEditorControl : UserControl
 
     private async Task NewDocumentAsync()
     {
-        if (_editorView is null || _isLoading)
+        if (_editorView is null || _isLoading || _isSaving)
         {
             return;
         }
 
         _currentPath = null;
+        _lossyDocxSourcePath = null;
         RememberStorageVersion(null);
         UpdateCollaborationDocumentPath();
         var document = DocumentTemplates.CreateDefaultDocument();
@@ -1245,14 +1272,53 @@ public partial class WordEditorControl : UserControl
         ResetPdfIndicators();
     }
 
-    private async Task SaveDocumentAsync(string? suggestedName = null)
+    private Task SaveDocumentAsync()
     {
-        if (_editorView is null || _isLoading)
+        return SaveDocumentAsync(forcePicker: false);
+    }
+
+    private async Task SaveDocumentAsync(bool forcePicker)
+    {
+        if (_editorView is null || _isLoading || _isSaving)
         {
             return;
         }
 
-        var path = _currentPath;
+        // 同一编辑会话只允许一个保存流程，包括文件选择。
+        _isSaving = true;
+        try
+        {
+            await SaveDocumentCoreAsync(forcePicker);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await ShowDialogAsync(new MessageDialog("无法保存文档", ex.Message));
+        }
+        finally
+        {
+            _isSaving = false;
+        }
+    }
+
+    private async Task SaveDocumentCoreAsync(bool forcePicker)
+    {
+        if (_editorView is null)
+        {
+            return;
+        }
+
+        if (_lossyDocxSourcePath is not null)
+        {
+            await ShowDialogAsync(new MessageDialog(
+                "DOCX 内容可能丢失",
+                "此文档包含编辑器无法保证保留的内容，已禁止覆盖原文件。请使用“另存为”将可编辑内容写入其他文件。"));
+            if (!forcePicker)
+            {
+                return;
+            }
+        }
+
+        var path = forcePicker ? null : _currentPath;
         if (string.IsNullOrWhiteSpace(path))
         {
             var storageProvider = ResolveStorageProvider();
@@ -1265,7 +1331,9 @@ public partial class WordEditorControl : UserControl
             {
                 DefaultExtension = "docx",
                 FileTypeChoices = new[] { DocxFileType, PdfFileType, PostScriptFileType, XpsFileType, RtfFileType, MarkdownFileType, HtmlFileType },
-                SuggestedFileName = ResolveSuggestedFileName(suggestedName)
+                SuggestedFileName = ResolveSuggestedFileName(forcePicker && _currentPath is not null
+                    ? Path.GetFileNameWithoutExtension(_currentPath)
+                    : null)
             });
 
             path = file?.TryGetLocalPath();
@@ -1276,6 +1344,15 @@ public partial class WordEditorControl : UserControl
             return;
         }
 
+        if (_lossyDocxSourcePath is { } source && PathsEqual(source, path))
+        {
+            await ShowDialogAsync(new MessageDialog("无法覆盖原文件", "请选择与原文件不同的保存位置。"));
+            return;
+        }
+
+        var state = ResolveDocumentState();
+        var stateId = state?.ContentStateId;
+        StorageVersion? savedVersion = null;
         if (IsMarkdownPath(path))
         {
             var markdown = MarkdownDocumentConverter.ToMarkdown(_editorView.Document, CreateMarkdownOptions());
@@ -1317,53 +1394,67 @@ public partial class WordEditorControl : UserControl
         }
         else
         {
-            if (!await SaveDocxAtomicallyAsync(path))
+            savedVersion = await SaveDocxAtomicallyAsync(path);
+            if (savedVersion is null)
             {
                 return;
             }
         }
         _currentPath = path;
-        RememberStorageVersion(path);
+        _storageVersionPath = savedVersion is null ? null : Path.GetFullPath(path);
+        _storageVersion = savedVersion;
+        _lossyDocxSourcePath = null;
         UpdateCollaborationDocumentPath();
-        MarkDocumentSaved();
-        // 正式文件已持久化，清除本会话的恢复快照。
-        await DiscardCurrentRecoveryAsync();
+        if (stateId is { } savedStateId && ReferenceEquals(state, ResolveDocumentState()))
+        {
+            state!.MarkSaved(savedStateId);
+        }
+        UpdateWindowTitle();
+        _lastDirtyState = IsDocumentDirty();
+        if (!IsDocumentDirty())
+        {
+            // 保存期间有新编辑时保留恢复快照。
+            await DiscardCurrentRecoveryAsync();
+        }
     }
 
     /// <summary>
     /// 以同目录临时文件 + 校验 + 替换的方式保存 DOCX。
     /// 检测到外部改写时中止保存，要求用户另存为，避免静默覆盖。
     /// </summary>
-    private async Task<bool> SaveDocxAtomicallyAsync(string path)
+    private async Task<StorageVersion?> SaveDocxAtomicallyAsync(string path)
     {
         if (_editorView is null)
         {
-            return false;
+            return null;
         }
 
         var fullPath = Path.GetFullPath(path);
         var expectedVersion = _storageVersion is { } version
-                              && string.Equals(_storageVersionPath, fullPath, StringComparison.OrdinalIgnoreCase)
+                              && _storageVersionPath is not null && PathsEqual(_storageVersionPath, fullPath)
             ? version
             : (StorageVersion?)null;
 
         try
         {
-            await using var session = await _documentStorage.BeginWriteAsync(
-                new DocumentLocation(path),
-                expectedVersion,
-                CancellationToken.None);
-            new DocxExporter().Save(_editorView.Document, session.Content);
-            await session.CommitAsync(CancellationToken.None);
-            return true;
+            // 在编辑线程取得快照，编码和文件校验交给后台。
+            var snapshot = DocumentClone.Clone(_editorView.Document);
+            return await Task.Run(async () =>
+                await _persistence.Docx.SaveAsync(path, snapshot, expectedVersion, CancellationToken.None));
         }
         catch (DocumentStorageConflictException)
         {
             await ShowDialogAsync(new MessageDialog(
                 "保存冲突",
                 "文件已在编辑期间被其他程序修改。请使用“另存为”保存到新位置，避免覆盖外部修改。"));
-            return false;
+            return null;
         }
+    }
+
+    private static bool PathsEqual(string left, string right)
+    {
+        return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right),
+            OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>更新当前文档的存储版本；非 DOCX 格式不参与版本比较。</summary>
@@ -1378,7 +1469,7 @@ public partial class WordEditorControl : UserControl
 
         var fullPath = Path.GetFullPath(path);
         _storageVersionPath = fullPath;
-        _storageVersion = _documentStorage.TryGetVersion(fullPath, out var version) ? version : null;
+        _storageVersion = _persistence.Storage.TryGetVersion(fullPath, out var version) ? version : null;
     }
 
     private static bool UsesDocxStorage(string path)
@@ -1798,21 +1889,9 @@ public partial class WordEditorControl : UserControl
         return !string.Equals(currentHash, preservedData.Manifest.ContentHash, StringComparison.Ordinal);
     }
 
-    private async Task SaveDocumentAsAsync()
+    private Task SaveDocumentAsAsync()
     {
-        var previousPath = _currentPath;
-        _currentPath = null;
-        UpdateCollaborationDocumentPath();
-        var suggestedName = string.IsNullOrWhiteSpace(previousPath)
-            ? "Untitled"
-            : Path.GetFileNameWithoutExtension(previousPath);
-        await SaveDocumentAsync(suggestedName);
-        if (string.IsNullOrWhiteSpace(_currentPath))
-        {
-            _currentPath = previousPath;
-            UpdateCollaborationDocumentPath();
-            UpdateWindowTitle();
-        }
+        return SaveDocumentAsync(forcePicker: true);
     }
 
     private static bool IsMarkdownPath(string? path)
@@ -2241,42 +2320,6 @@ public partial class WordEditorControl : UserControl
             }
 
             return snapshot.IsFindAvailable;
-        }
-
-        Task ShowFindReplaceDialogAsync(bool replaceMode)
-        {
-            if (!canInteract())
-            {
-                return Task.CompletedTask;
-            }
-
-            if (_findReplaceDialog is null)
-            {
-                // 对话框只绑定视图模型；查找/替换仍经正式编辑命令入口执行。
-                var viewModel = new FindReplaceDialogViewModel(
-                    (commandId, payload) => ExecuteEditorCommandAsync(commandId, payload));
-                viewModel.CloseRequested.RegisterHandler(context =>
-                {
-                    context.SetOutput(System.Reactive.Unit.Default);
-                    _findReplaceDialog?.Close();
-                });
-
-                _findReplaceDialog = new FindReplaceDialog { ViewModel = viewModel };
-                _findReplaceDialog.Closed += (_, _) => _findReplaceDialog = null;
-            }
-
-            var dialogViewModel = _findReplaceDialog.ViewModel;
-            if (dialogViewModel is null)
-            {
-                return Task.CompletedTask;
-            }
-
-            dialogViewModel.IsReplaceMode = replaceMode;
-            ShowOwnedWindow(_findReplaceDialog);
-            _findReplaceDialog.Activate();
-            // 打开后焦点留在查找框，避免输入被编辑器抢走。
-            _findReplaceDialog.FocusFindBox();
-            return Task.CompletedTask;
         }
 
         async Task OpenLineSpacingOptionsAsync()
@@ -9247,9 +9290,9 @@ public partial class WordEditorControl : UserControl
         }
     }
 
-    private async Task LoadDocumentAsync(string path)
+    internal async Task LoadDocumentAsync(string path)
     {
-        if (_editorView is null)
+        if (_editorView is null || _isSaving)
         {
             return;
         }
@@ -9272,6 +9315,8 @@ public partial class WordEditorControl : UserControl
         try
         {
             Document document;
+            string? lossyDocxSourcePath = null;
+            StorageVersion? loadedVersion = null;
             if (IsMarkdownPath(path))
             {
                 var markdown = await File.ReadAllTextAsync(path);
@@ -9326,11 +9371,22 @@ public partial class WordEditorControl : UserControl
             }
             else
             {
-                document = await Task.Run(() => new DocxImporter().Load(path));
+                var (result, version) = await Task.Run(async () =>
+                    await _persistence.Docx.ReadAsync(path, CancellationToken.None));
+                loadedVersion = version;
+                document = result.Document ?? throw new DocumentResourceLimitException(
+                    result.Diagnostics.FirstOrDefault()?.Message ?? "无法导入 DOCX。");
+                // 当前导出器无法保证保留诊断所标记的部件或关系。
+                if (result.Diagnostics.Count > 0)
+                {
+                    lossyDocxSourcePath = Path.GetFullPath(path);
+                }
             }
             await _editorView.LoadDocumentAsync(document);
             _currentPath = path;
-            RememberStorageVersion(path);
+            _lossyDocxSourcePath = lossyDocxSourcePath;
+            _storageVersionPath = loadedVersion is null ? null : Path.GetFullPath(path);
+            _storageVersion = loadedVersion;
             UpdateCollaborationDocumentPath();
             MarkDocumentSaved();
             InitializeRecoverySession(path);
@@ -9340,6 +9396,7 @@ public partial class WordEditorControl : UserControl
         catch (Exception ex)
         {
             Console.WriteLine($"Failed to load document: {ex.Message}");
+            await ShowDialogAsync(new MessageDialog("无法打开文档", ex.Message));
         }
         finally
         {
@@ -10728,35 +10785,50 @@ public partial class WordEditorControl : UserControl
         _ribbon?.RefreshState();
     }
 
-    /// <summary>执行“文档”菜单中的宿主级文件命令；编辑命令走正式命令路由。</summary>
-    private async ValueTask ExecuteHostMenuCommandAsync(string commandId, object? payload)
+    private Task ShowFindReplaceDialogAsync(bool replaceMode)
     {
-        switch (commandId)
+        if (!CanInteract())
         {
-            case WordDocumentMenuViewModel.HostCommands.New:
-                await NewDocumentAsync();
-                break;
-            case WordDocumentMenuViewModel.HostCommands.Open:
-                await OpenDocumentAsync();
-                break;
-            case WordDocumentMenuViewModel.HostCommands.Save:
-                await SaveDocumentAsync();
-                break;
-            case WordDocumentMenuViewModel.HostCommands.SaveAs:
-                await SaveDocumentAsAsync();
-                break;
-            case WordDocumentMenuViewModel.HostCommands.ExportPdf:
-                await ExportPdfFromMenuAsync();
-                break;
-            case WordDocumentMenuViewModel.HostCommands.Print:
-                await ShowPrintDialogAsync();
-                break;
-            case WordDocumentMenuViewModel.HostCommands.Close:
-                ResolveOwnerWindow()?.Close();
-                break;
+            return Task.CompletedTask;
         }
 
-        _documentMenuViewModel?.Refresh();
+        if (_findReplaceDialog is null)
+        {
+            // 对话框只绑定视图模型；查找/替换仍经正式编辑命令入口执行。
+            var viewModel = new FindReplaceDialogViewModel(
+                ExecuteEditorCommandFromPaneAsync);
+            viewModel.CloseRequested.RegisterHandler(context =>
+            {
+                context.SetOutput(System.Reactive.Unit.Default);
+                _findReplaceDialog?.Close();
+            });
+
+            _findReplaceDialog = new FindReplaceDialog { ViewModel = viewModel };
+            _findReplaceDialog.Closed += (_, _) => _findReplaceDialog = null;
+        }
+
+        var dialogViewModel = _findReplaceDialog.ViewModel;
+        if (dialogViewModel is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        dialogViewModel.IsReplaceMode = replaceMode;
+        ShowOwnedWindow(_findReplaceDialog);
+        _findReplaceDialog.Activate();
+        // 打开后焦点留在查找框，避免输入被编辑器抢走。
+        _findReplaceDialog.FocusFindBox();
+        return Task.CompletedTask;
+    }
+
+    private Task CloseDocumentWindowAsync()
+    {
+        // 保存仍在提交时保留窗口与当前会话。
+        if (!_isSaving)
+        {
+            ResolveOwnerWindow()?.Close();
+        }
+        return Task.CompletedTask;
     }
 
     private async Task ExportPdfFromMenuAsync()

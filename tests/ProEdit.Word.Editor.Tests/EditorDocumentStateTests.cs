@@ -77,6 +77,22 @@ public sealed class EditorDocumentStateTests
     }
 
     [Fact]
+    public async Task MarkSavedSnapshot_LeavesLaterEditDirty()
+    {
+        var session = CreateSessionWithText("Alpha");
+        var history = new EditorCommandHistory(session);
+        history.ExecuteWithHistory(session, new InsertTextCommand("A"), () => session.InsertText("A"));
+        var savingState = history.ContentStateId;
+        // 模拟后台写入期间又输入了一个字符。
+        history.ExecuteWithHistory(session, new InsertTextCommand("B"), () => session.InsertText("B"));
+        history.MarkSaved(savingState);
+
+        Assert.True(history.IsDirty);
+        await history.UndoAsync();
+        Assert.False(history.IsDirty);
+    }
+
+    [Fact]
     public async Task UndoPastSavedPoint_IsDirty_RedoBackIsClean()
     {
         var session = CreateSessionWithText("Alpha");

@@ -97,6 +97,23 @@ public sealed class AtomicSaveTests : IDisposable
     }
 
     [Fact]
+    public async Task Commit_WhenTargetChangesAfterBegin_RejectsOverwrite()
+    {
+        var path = Path.Combine(_directory, "late-conflict.txt");
+        var version = await WriteAsync(path, "original", null);
+        // 模拟两个写入会话基于同一文件版本开始保存。
+        await using (var pending = await _storage.BeginWriteAsync(new DocumentLocation(path), version, CancellationToken.None))
+        {
+            await pending.Content.WriteAsync(Encoding.UTF8.GetBytes("stale"));
+            await WriteAsync(path, "newer", version);
+
+            await Assert.ThrowsAsync<DocumentStorageConflictException>(async () => await pending.CommitAsync(CancellationToken.None));
+        }
+        Assert.Equal("newer", await File.ReadAllTextAsync(path));
+        Assert.Empty(GetTemporaryFiles());
+    }
+
+    [Fact]
     public async Task Commit_InvalidDocx_ThrowsAndDoesNotCreateTarget()
     {
         var path = Path.Combine(_directory, "broken.docx");

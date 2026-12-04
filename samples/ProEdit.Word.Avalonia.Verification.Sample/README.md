@@ -31,6 +31,13 @@ dotnet run --project samples/ProEdit.Word.Avalonia.Verification.Sample -c Releas
 dotnet test samples/ProEdit.Word.Avalonia.Verification.Sample/ProEdit.Word.Avalonia.Verification.Sample.csproj -c Release -m:1
 ```
 
+如果 VSTest 无法连接示例的测试进程，可直接通过 xUnit 运行同一组用例：
+
+```powershell
+dotnet build samples/ProEdit.Word.Avalonia.Verification.Sample -c Release -m:1
+dotnet samples/ProEdit.Word.Avalonia.Verification.Sample/bin/Release/net10.0/ProEdit.Word.Avalonia.Verification.Sample.dll -automated
+```
+
 ## 说明
 
 - Headless 验证不代表真机 IME、剪贴板、打印或屏幕阅读器已验证。
