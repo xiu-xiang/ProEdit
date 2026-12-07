@@ -11,6 +11,8 @@ public sealed class EditorReferencesCommandMap
 {
     private const string TocTagPrefix = "TOC";
     private const string TocTitleText = "Table of Contents";
+    private const string TocBookmarkPrefix = "_Toc";
+    private const int TocMaxUpdateRounds = 5;
     private const int ReferenceSingleLineSpacingTwips = 240;
     private const string TofTagPrefix = "TOF";
     private const string TofTitleText = "Table of Figures";
@@ -26,6 +28,9 @@ public sealed class EditorReferencesCommandMap
     private int _endnoteCounter;
     private int _citationCounter;
     private readonly Dictionary<string, int> _captionCounters = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>最近一次目录更新的轮次与收敛状态，供宿主提示和测试断言。</summary>
+    public TableOfContentsUpdateResult? LastTableOfContentsUpdate { get; private set; }
 
     public EditorReferencesCommandMap(EditorCommandRouterAdapter router, IEditorMutableSession session, EditorServices services)
     {
@@ -97,7 +102,8 @@ public sealed class EditorReferencesCommandMap
     {
         var request = NormalizeTocRequest(payload);
         var contentWidth = ResolveTocContentWidth(_session.Caret);
-        var paragraphs = BuildTocParagraphs(request, _session.Layout, contentWidth);
+        var plan = BuildTocPlan(request);
+        var paragraphs = BuildTocParagraphs(plan, request, contentWidth);
         var properties = new ContentControlProperties
         {
             Id = _contentControlCounter++,
@@ -531,35 +537,7 @@ public sealed class EditorReferencesCommandMap
 
     private void UpdateTableOfContentsInternal(EditorTocInsertRequest fallback, int? tocId = null)
     {
-        var blocks = _session.Document.Blocks;
-        var updated = false;
-
-        for (var i = 0; i < blocks.Count;)
-        {
-            if (blocks[i] is ContentControlStartBlock start
-                && IsTocTag(start.Properties.Tag)
-                && (!tocId.HasValue || start.Properties.Id == tocId))
-            {
-                if (TryReplaceTocContent(start, i, fallback, out var endIndex))
-                {
-                    updated = true;
-                    i = endIndex + 1;
-                    if (tocId.HasValue)
-                    {
-                        break;
-                    }
-
-                    continue;
-                }
-            }
-
-            i++;
-        }
-
-        if (updated)
-        {
-            _session.RefreshLayout();
-        }
+        LastTableOfContentsUpdate = UpdateTocContent(fallback, tocId);
     }
 
     private void UpdateTableOfContentsById(int? tocId, EditorTocInsertRequest fallback)
@@ -567,28 +545,212 @@ public sealed class EditorReferencesCommandMap
         UpdateTableOfContentsInternal(fallback, tocId);
     }
 
-    private bool TryReplaceTocContent(
-        ContentControlStartBlock start,
-        int startIndex,
-        EditorTocInsertRequest fallback,
-        out int endIndex)
+    private TableOfContentsUpdateResult UpdateTocContent(EditorTocInsertRequest fallback, int? tocId)
     {
-        endIndex = -1;
-        var blocks = _session.Document.Blocks;
-        var end = FindMatchingContentControlEndBlock(blocks, startIndex + 1, start.Properties.Id);
-        if (end < 0)
+        var writtenSignatures = new Dictionary<int, string>();
+        var updated = false;
+        for (var round = 1; round <= TocMaxUpdateRounds; round++)
         {
-            return false;
+            var spans = FindTocSpans(tocId);
+            if (spans.Count == 0)
+            {
+                return new TableOfContentsUpdateResult(round - 1, updated, Converged: true, Message: null);
+            }
+
+            var changed = false;
+            foreach (var span in spans)
+            {
+                var request = ParseTocTag(span.Start.Properties.Tag, fallback);
+                var plan = BuildTocPlan(request);
+                var signature = BuildTocSignature(plan);
+                var tocKey = span.Start.Properties.Id ?? -1;
+                if (writtenSignatures.TryGetValue(tocKey, out var written)
+                    && written == signature)
+                {
+                    continue;
+                }
+
+                ReplaceTocContent(span, request, plan);
+                writtenSignatures[tocKey] = signature;
+                changed = true;
+                updated = true;
+            }
+
+            if (!changed)
+            {
+                return new TableOfContentsUpdateResult(round - 1, updated, Converged: true, Message: null);
+            }
+
+            _session.RefreshLayout();
+
+            // 目录内容会改变页数，页码稳定后才算收敛；未收敛时保留最后一次完整结果。
+            var stable = true;
+            foreach (var span in FindTocSpans(tocId))
+            {
+                var request = ParseTocTag(span.Start.Properties.Tag, fallback);
+                var plan = BuildTocPlan(request);
+                var tocKey = span.Start.Properties.Id ?? -1;
+                if (!writtenSignatures.TryGetValue(tocKey, out var written)
+                    || written != BuildTocSignature(plan))
+                {
+                    stable = false;
+                    break;
+                }
+            }
+
+            if (stable)
+            {
+                return new TableOfContentsUpdateResult(round, updated, Converged: true, Message: null);
+            }
         }
 
-        var request = ParseTocTag(start.Properties.Tag, fallback);
+        return new TableOfContentsUpdateResult(
+            TocMaxUpdateRounds,
+            updated,
+            Converged: false,
+            Message: "Table of contents did not converge within 5 layout rounds.");
+    }
+
+    private List<TocSpan> FindTocSpans(int? tocId)
+    {
+        var spans = new List<TocSpan>();
+        var blocks = _session.Document.Blocks;
+        for (var index = 0; index < blocks.Count; index++)
+        {
+            if (blocks[index] is not ContentControlStartBlock start
+                || !IsTocTag(start.Properties.Tag)
+                || (tocId.HasValue && start.Properties.Id != tocId))
+            {
+                continue;
+            }
+
+            var end = FindMatchingContentControlEndBlock(blocks, index + 1, start.Properties.Id);
+            if (end >= 0)
+            {
+                spans.Add(new TocSpan(start, index, end));
+            }
+        }
+
+        return spans;
+    }
+
+    private void ReplaceTocContent(TocSpan span, EditorTocInsertRequest request, TocPlan plan)
+    {
+        var blocks = _session.Document.Blocks;
         var contentWidth = ResolveTocContentWidth(_session.Caret);
-        var paragraphs = BuildTocParagraphs(request, _session.Layout, contentWidth);
-        blocks.RemoveRange(startIndex + 1, end - startIndex - 1);
-        blocks.InsertRange(startIndex + 1, paragraphs);
-        endIndex = startIndex + 1 + paragraphs.Count;
-        start.Properties.Tag = BuildTocTag(request);
-        return true;
+        var paragraphs = BuildTocParagraphs(plan, request, contentWidth);
+        blocks.RemoveRange(span.StartIndex + 1, span.EndIndex - span.StartIndex - 1);
+        blocks.InsertRange(span.StartIndex + 1, paragraphs);
+        span.Start.Properties.Tag = BuildTocTag(request);
+    }
+
+    private TocPlan BuildTocPlan(EditorTocInsertRequest request)
+    {
+        var headings = CollectHeadingEntries(request.MaxLevel);
+        var pageTexts = PageNumberTextFormatter.BuildPageNumberTexts(
+            _session.Layout.Pages,
+            _session.Layout.PageSections);
+        var entries = new List<TocHeadingPlan>(headings.Count);
+        foreach (var heading in headings)
+        {
+            var anchor = EnsureTocBookmark(heading.ParagraphIndex);
+            var pageText = request.ShowPageNumbers
+                ? ResolvePageNumberText(pageTexts, _session.Layout, heading.ParagraphIndex)
+                : string.Empty;
+            entries.Add(new TocHeadingPlan(heading.Level, heading.Text, anchor, pageText));
+        }
+
+        return new TocPlan(entries);
+    }
+
+    private static string BuildTocSignature(TocPlan plan)
+    {
+        var builder = new StringBuilder();
+        foreach (var entry in plan.Headings)
+        {
+            builder.Append(entry.Level)
+                .Append('|')
+                .Append(entry.Anchor)
+                .Append('|')
+                .Append(entry.Text)
+                .Append('|')
+                .Append(entry.PageText)
+                .Append('\n');
+        }
+
+        return builder.ToString();
+    }
+
+    private string EnsureTocBookmark(int paragraphIndex)
+    {
+        var document = _session.Document;
+        var paragraph = document.GetParagraph(paragraphIndex);
+        foreach (var inline in paragraph.Inlines)
+        {
+            if (inline is BookmarkStartInline start
+                && start.Name.StartsWith(TocBookmarkPrefix, StringComparison.OrdinalIgnoreCase)
+                && HasMatchingBookmarkEnd(paragraph, start.Id))
+            {
+                return start.Name;
+            }
+        }
+
+        var name = GenerateTocBookmarkName(document);
+        var id = GenerateBookmarkId(document);
+        var length = DocumentEditHelpers.GetParagraphLength(paragraph);
+        EditorBookmarkAnchors.Insert(
+            document,
+            new TextRange(new TextPosition(paragraphIndex, 0), new TextPosition(paragraphIndex, length)),
+            id,
+            name);
+        return name;
+    }
+
+    private static bool HasMatchingBookmarkEnd(ParagraphBlock paragraph, int id)
+    {
+        foreach (var inline in paragraph.Inlines)
+        {
+            if (inline is BookmarkEndInline end && end.Id == id)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string GenerateTocBookmarkName(Document document)
+    {
+        var next = 1;
+        foreach (var start in DocumentBookmarkIndex.GetStarts(document))
+        {
+            if (!start.Name.StartsWith(TocBookmarkPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (int.TryParse(
+                    start.Name.AsSpan(TocBookmarkPrefix.Length),
+                    NumberStyles.None,
+                    CultureInfo.InvariantCulture,
+                    out var number))
+            {
+                next = Math.Max(next, number + 1);
+            }
+        }
+
+        return TocBookmarkPrefix + next.ToString("D9", CultureInfo.InvariantCulture);
+    }
+
+    private static int GenerateBookmarkId(Document document)
+    {
+        var max = 0;
+        foreach (var start in DocumentBookmarkIndex.GetStarts(document))
+        {
+            max = Math.Max(max, start.Id);
+        }
+
+        return max + 1;
     }
 
     private EditorTocInsertRequest NormalizeTocRequest(object? payload)
@@ -680,7 +842,7 @@ public sealed class EditorReferencesCommandMap
                && tag.TrimStart().StartsWith(TocTagPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
-    private List<ParagraphBlock> BuildTocParagraphs(EditorTocInsertRequest request, DocumentLayout layout, float contentWidth)
+    private List<ParagraphBlock> BuildTocParagraphs(TocPlan plan, EditorTocInsertRequest request, float contentWidth)
     {
         var paragraphs = new List<ParagraphBlock>();
         var titleParagraph = new ParagraphBlock(TocTitleText);
@@ -691,14 +853,8 @@ public sealed class EditorReferencesCommandMap
 
         paragraphs.Add(titleParagraph);
 
-        var headings = CollectHeadingEntries(request.MaxLevel);
-        if (headings.Count == 0)
-        {
-            return paragraphs;
-        }
-
         var indentStep = MathF.Max(0f, _session.LayoutSettings.ListIndent);
-        foreach (var heading in headings)
+        foreach (var heading in plan.Headings)
         {
             var level = Math.Clamp(heading.Level, 1, 9);
             var indentLeft = indentStep * Math.Max(0, level - 1);
@@ -721,12 +877,18 @@ public sealed class EditorReferencesCommandMap
                 }
             }
 
-            paragraph.Inlines.Add(new RunInline(heading.Text));
+            var headingRun = new RunInline(heading.Text);
+            if (request.UseHyperlinks)
+            {
+                // 目录文字链接到标题段落上的稳定书签。
+                headingRun.Hyperlink = new HyperlinkInfo(null, heading.Anchor, null);
+            }
+
+            paragraph.Inlines.Add(headingRun);
             if (request.ShowPageNumbers)
             {
-                var pageNumber = ResolvePageNumber(layout, heading.ParagraphIndex);
                 paragraph.Inlines.Add(new RunInline("\t"));
-                paragraph.Inlines.Add(new RunInline(pageNumber.ToString(CultureInfo.InvariantCulture)));
+                paragraph.Inlines.Add(new RunInline(heading.PageText));
             }
 
             paragraphs.Add(paragraph);
@@ -933,14 +1095,33 @@ public sealed class EditorReferencesCommandMap
 
     private static int ResolvePageNumber(DocumentLayout layout, int paragraphIndex)
     {
+        var pageIndex = ResolvePageIndex(layout, paragraphIndex);
+        return pageIndex < 0 ? 1 : pageIndex + 1;
+    }
+
+    private static int ResolvePageIndex(DocumentLayout layout, int paragraphIndex)
+    {
         if (!layout.ParagraphLineRanges.TryGetValue(paragraphIndex, out var range) || range.Count == 0)
         {
-            return 1;
+            return -1;
         }
 
         var lineIndex = Math.Clamp(range.Start, 0, Math.Max(0, layout.LineIndex.LineCount - 1));
-        var pageIndex = layout.LineIndex.GetPageForLine(lineIndex);
-        return pageIndex < 0 ? 1 : pageIndex + 1;
+        return layout.LineIndex.GetPageForLine(lineIndex);
+    }
+
+    private static string ResolvePageNumberText(
+        IReadOnlyList<string> pageTexts,
+        DocumentLayout layout,
+        int paragraphIndex)
+    {
+        if (pageTexts.Count == 0)
+        {
+            return "1";
+        }
+
+        var pageIndex = ResolvePageIndex(layout, paragraphIndex);
+        return pageIndex >= 0 && pageIndex < pageTexts.Count ? pageTexts[pageIndex] : "1";
     }
 
     private static bool TryGetHeadingLevel(Document document, ParagraphBlock paragraph, out int level)
@@ -1347,6 +1528,12 @@ public sealed class EditorReferencesCommandMap
     }
 
     private readonly record struct TocHeadingEntry(int ParagraphIndex, int Level, string Text);
+
+    private readonly record struct TocHeadingPlan(int Level, string Text, string Anchor, string PageText);
+
+    private sealed record TocPlan(IReadOnlyList<TocHeadingPlan> Headings);
+
+    private readonly record struct TocSpan(ContentControlStartBlock Start, int StartIndex, int EndIndex);
 
     private int GetNextCaptionIndex(string label)
     {
@@ -2532,3 +2719,6 @@ public sealed class EditorReferencesCommandMap
 
     private readonly record struct IndexEntry(string Text, int ParagraphIndex);
 }
+
+/// <summary>目录更新结果：轮次、是否写入以及是否在限定轮次内收敛。</summary>
+public readonly record struct TableOfContentsUpdateResult(int Rounds, bool Updated, bool Converged, string? Message);

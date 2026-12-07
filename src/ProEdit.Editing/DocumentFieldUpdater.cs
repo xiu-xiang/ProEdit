@@ -9,11 +9,23 @@ public static class DocumentFieldUpdater
 {
     public static bool UpdateFields(Document document, DocumentLayout layout, TextRange? range, bool pageNumbersOnly)
     {
+        return UpdateFields(document, layout, range, pageNumbersOnly, options: null).Updated;
+    }
+
+    /// <summary>更新范围内域的缓存结果，并返回未更新项的诊断。</summary>
+    public static FieldUpdateResult UpdateFields(
+        Document document,
+        DocumentLayout layout,
+        TextRange? range,
+        bool pageNumbersOnly,
+        FieldEvaluationOptions? options)
+    {
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(layout);
 
-        var context = new FieldUpdateContext(document, layout);
-        var updated = false;
+        var context = new FieldUpdateContext(document, layout, options);
+        var diagnostics = new List<FieldUpdateDiagnostic>();
+        var updatedCount = 0;
         for (var paragraphIndex = 0; paragraphIndex < context.Paragraphs.Count; paragraphIndex++)
         {
             var paragraph = context.Paragraphs[paragraphIndex];
@@ -31,33 +43,54 @@ public static class DocumentFieldUpdater
                     continue;
                 }
 
-                if (TryBuildFieldResult(context, span, paragraph, paragraphIndex, pageNumbersOnly, out var resultInline))
+                var outcome = TryBuildFieldResult(context, span, paragraph, paragraphIndex, pageNumbersOnly, out var resultInline);
+                if (outcome == FieldBuildOutcome.Updated)
                 {
                     ReplaceFieldResult(paragraph, span, resultInline);
-                    updated = true;
+                    updatedCount++;
+                }
+                else if (TryCreateDiagnostic(outcome, span, paragraphIndex, out var diagnostic))
+                {
+                    diagnostics.Add(diagnostic);
                 }
             }
         }
 
-        return updated;
+        diagnostics.Sort(static (left, right) =>
+        {
+            var compare = left.ParagraphIndex.CompareTo(right.ParagraphIndex);
+            return compare != 0 ? compare : left.Offset.CompareTo(right.Offset);
+        });
+        return new FieldUpdateResult(updatedCount, diagnostics);
     }
 
     public static bool UpdateFieldAtPosition(Document document, DocumentLayout layout, TextPosition position, bool pageNumbersOnly)
     {
+        return UpdateFieldAtPosition(document, layout, position, pageNumbersOnly, options: null).Updated;
+    }
+
+    /// <summary>更新单个位置所属域的缓存结果，并返回诊断。</summary>
+    public static FieldUpdateResult UpdateFieldAtPosition(
+        Document document,
+        DocumentLayout layout,
+        TextPosition position,
+        bool pageNumbersOnly,
+        FieldEvaluationOptions? options)
+    {
         ArgumentNullException.ThrowIfNull(document);
         ArgumentNullException.ThrowIfNull(layout);
 
-        var context = new FieldUpdateContext(document, layout);
+        var context = new FieldUpdateContext(document, layout, options);
         if (position.ParagraphIndex < 0 || position.ParagraphIndex >= context.Paragraphs.Count)
         {
-            return false;
+            return FieldUpdateResult.Empty;
         }
 
         var paragraph = context.Paragraphs[position.ParagraphIndex];
         var spans = BuildFieldSpans(paragraph);
         if (spans.Count == 0)
         {
-            return false;
+            return FieldUpdateResult.Empty;
         }
 
         foreach (var span in spans)
@@ -67,19 +100,48 @@ public static class DocumentFieldUpdater
                 continue;
             }
 
-            if (TryBuildFieldResult(context, span, paragraph, position.ParagraphIndex, pageNumbersOnly, out var resultInline))
+            var outcome = TryBuildFieldResult(context, span, paragraph, position.ParagraphIndex, pageNumbersOnly, out var resultInline);
+            if (outcome == FieldBuildOutcome.Updated)
             {
                 ReplaceFieldResult(paragraph, span, resultInline);
-                return true;
+                return new FieldUpdateResult(1, Array.Empty<FieldUpdateDiagnostic>());
             }
 
+            return TryCreateDiagnostic(outcome, span, position.ParagraphIndex, out var diagnostic)
+                ? new FieldUpdateResult(0, new[] { diagnostic })
+                : FieldUpdateResult.Empty;
+        }
+
+        return FieldUpdateResult.Empty;
+    }
+
+    private static bool TryCreateDiagnostic(
+        FieldBuildOutcome outcome,
+        FieldSpan span,
+        int paragraphIndex,
+        out FieldUpdateDiagnostic diagnostic)
+    {
+        var instruction = span.Start.Instruction;
+        var (kind, message) = outcome switch
+        {
+            FieldBuildOutcome.Locked => (FieldUpdateDiagnosticKind.LockedField, "Field is locked."),
+            FieldBuildOutcome.Unsupported => (FieldUpdateDiagnosticKind.UnsupportedField, "Field is not evaluated by the generic updater."),
+            FieldBuildOutcome.MissingReference => (FieldUpdateDiagnosticKind.MissingReference, "Field reference could not be resolved."),
+            FieldBuildOutcome.EvaluationFailed => (FieldUpdateDiagnosticKind.EvaluationFailed, "Field result could not be evaluated."),
+            _ => (FieldUpdateDiagnosticKind.EvaluationFailed, string.Empty)
+        };
+
+        if (message.Length == 0)
+        {
+            diagnostic = default;
             return false;
         }
 
-        return false;
+        diagnostic = new FieldUpdateDiagnostic(kind, instruction, paragraphIndex, span.StartOffset, message);
+        return true;
     }
 
-    private static bool TryBuildFieldResult(
+    private static FieldBuildOutcome TryBuildFieldResult(
         FieldUpdateContext context,
         FieldSpan span,
         ParagraphBlock paragraph,
@@ -89,25 +151,38 @@ public static class DocumentFieldUpdater
     {
         resultInline = null;
         var fieldStart = span.Start;
-        if (fieldStart.IsLocked)
-        {
-            return false;
-        }
-
         var definition = fieldStart.Definition ??= FieldInstructionParser.Parse(fieldStart.Instruction);
         if (definition is null)
         {
-            return false;
+            return FieldBuildOutcome.Skipped;
         }
 
         if (pageNumbersOnly && !IsPageNumberField(definition))
         {
-            return false;
+            return FieldBuildOutcome.Skipped;
+        }
+
+        if (fieldStart.IsLocked)
+        {
+            return FieldBuildOutcome.Locked;
+        }
+
+        if (definition.Kind is FieldKind.TocEntry or FieldKind.IndexEntry)
+        {
+            // 标记类域由目录/索引聚合器读取，本身没有可更新的结果。
+            return FieldBuildOutcome.Skipped;
+        }
+
+        if (definition.Kind == FieldKind.Unknown || !IsGenericFieldSupported(definition))
+        {
+            return FieldBuildOutcome.Unsupported;
         }
 
         if (!TryResolveFieldText(context, definition, span, paragraph, paragraphIndex, out var text, out var hyperlink))
         {
-            return false;
+            return IsReferenceField(definition)
+                ? FieldBuildOutcome.MissingReference
+                : FieldBuildOutcome.EvaluationFailed;
         }
 
         var (style, styleId) = ResolveFieldResultStyle(paragraph, span);
@@ -119,7 +194,28 @@ public static class DocumentFieldUpdater
 
         fieldStart.IsDirty = false;
         resultInline = run;
-        return true;
+        return FieldBuildOutcome.Updated;
+    }
+
+    private static bool IsGenericFieldSupported(FieldDefinition definition)
+    {
+        return definition.Kind is FieldKind.Page
+            or FieldKind.NumPages
+            or FieldKind.Date
+            or FieldKind.Time
+            or FieldKind.DocProperty
+            or FieldKind.Ref
+            or FieldKind.StyleRef
+            or FieldKind.Seq
+            or FieldKind.Citation
+            or FieldKind.Bibliography
+            or FieldKind.Index
+            or FieldKind.Hyperlink;
+    }
+
+    private static bool IsReferenceField(FieldDefinition definition)
+    {
+        return definition.Kind is FieldKind.Ref or FieldKind.StyleRef or FieldKind.DocProperty;
     }
 
     private static bool TryResolveFieldText(
@@ -141,9 +237,9 @@ public static class DocumentFieldUpdater
             case FieldKind.NumPages:
                 return context.TryGetTotalPagesText(new TextPosition(paragraphIndex, span.StartOffset), out text);
             case FieldKind.Date:
-                return TryFormatDateTimeField(definition, context.Now, false, out text);
+                return TryFormatDateTimeField(definition, context.Now, context.Culture, false, out text);
             case FieldKind.Time:
-                return TryFormatDateTimeField(definition, context.Now, true, out text);
+                return TryFormatDateTimeField(definition, context.Now, context.Culture, true, out text);
             case FieldKind.DocProperty:
             {
                 var name = GetFirstFieldArgument(definition);
@@ -305,11 +401,15 @@ public static class DocumentFieldUpdater
         return !hyperlink.IsEmpty;
     }
 
-    private static bool TryFormatDateTimeField(FieldDefinition definition, DateTimeOffset now, bool isTime, out string text)
+    private static bool TryFormatDateTimeField(
+        FieldDefinition definition,
+        DateTimeOffset now,
+        CultureInfo culture,
+        bool isTime,
+        out string text)
     {
         text = string.Empty;
         var format = GetFieldSwitch(definition, "\\@");
-        var culture = CultureInfo.CurrentCulture;
         var value = now.LocalDateTime;
 
         if (!string.IsNullOrWhiteSpace(format))
@@ -493,20 +593,23 @@ public static class DocumentFieldUpdater
         private readonly string[] _pageNumberTexts;
         private readonly string[] _totalPagesTexts;
 
-        public FieldUpdateContext(Document document, DocumentLayout layout)
+        public FieldUpdateContext(Document document, DocumentLayout layout, FieldEvaluationOptions? options)
         {
             _document = document;
             _layout = layout;
             Paragraphs = DocumentEditHelpers.BuildParagraphList(document);
-            _pageNumberTexts = BuildPageNumberTexts(layout.Pages, layout.PageSections);
+            _pageNumberTexts = PageNumberTextFormatter.BuildPageNumberTexts(layout.Pages, layout.PageSections);
             _totalPagesTexts = BuildTotalPagesTexts(layout.Pages, layout.PageSections, Math.Max(1, layout.Pages.Count));
-            Now = DateTimeOffset.Now;
+            Now = options?.Now ?? DateTimeOffset.Now;
+            Culture = ResolveCulture(document, options);
             ScanParagraphs();
         }
 
         public List<ParagraphBlock> Paragraphs { get; }
 
         public DateTimeOffset Now { get; }
+
+        public CultureInfo Culture { get; }
 
         public bool TryGetPageNumberText(TextPosition position, out string text)
         {
@@ -951,6 +1054,29 @@ public static class DocumentFieldUpdater
             return false;
         }
 
+        private static CultureInfo ResolveCulture(Document document, FieldEvaluationOptions? options)
+        {
+            if (options?.Culture is { } culture)
+            {
+                return culture;
+            }
+
+            var language = document.DefaultTextStyle.Language;
+            if (!string.IsNullOrWhiteSpace(language))
+            {
+                try
+                {
+                    return CultureInfo.GetCultureInfo(language);
+                }
+                catch (CultureNotFoundException)
+                {
+                    // 文档语言无效时回退到宿主当前区域。
+                }
+            }
+
+            return CultureInfo.CurrentCulture;
+        }
+
         private string BuildCitationDisplay(string tag)
         {
             var source = _document.CitationSources.FindByTag(tag);
@@ -1016,46 +1142,6 @@ public static class DocumentFieldUpdater
         }
     }
 
-    private static string[] BuildPageNumberTexts(
-        IReadOnlyList<PageLayout> pages,
-        IReadOnlyList<PageSectionSettings> pageSections)
-    {
-        if (pages.Count == 0)
-        {
-            return Array.Empty<string>();
-        }
-
-        var result = new string[pages.Count];
-        var currentNumber = 1;
-        var currentSectionIndex = -1;
-        var currentFormat = PageNumberFormat.Decimal;
-
-        for (var i = 0; i < pages.Count; i++)
-        {
-            var section = pageSections[Math.Clamp(i, 0, pageSections.Count - 1)];
-            var isFirstPageOfSection = currentSectionIndex != section.SectionIndex;
-            if (isFirstPageOfSection)
-            {
-                currentSectionIndex = section.SectionIndex;
-                var numbering = section.PageNumbering;
-                if (numbering?.Start.HasValue == true)
-                {
-                    currentNumber = Math.Max(1, numbering.Start.Value);
-                }
-
-                if (numbering?.Format.HasValue == true)
-                {
-                    currentFormat = numbering.Format.Value;
-                }
-            }
-
-            result[i] = FormatPageNumber(currentNumber, currentFormat);
-            currentNumber++;
-        }
-
-        return result;
-    }
-
     private static string[] BuildTotalPagesTexts(
         IReadOnlyList<PageLayout> pages,
         IReadOnlyList<PageSectionSettings> pageSections,
@@ -1083,87 +1169,10 @@ public static class DocumentFieldUpdater
                 }
             }
 
-            result[i] = FormatPageNumber(totalPages, currentFormat);
+            result[i] = PageNumberTextFormatter.FormatPageNumber(totalPages, currentFormat);
         }
 
         return result;
-    }
-
-    private static string FormatPageNumber(int value, PageNumberFormat format)
-    {
-        if (value <= 0)
-        {
-            return value.ToString(CultureInfo.InvariantCulture);
-        }
-
-        return format switch
-        {
-            PageNumberFormat.UpperRoman => ToRoman(value, true),
-            PageNumberFormat.LowerRoman => ToRoman(value, false),
-            PageNumberFormat.UpperLetter => ToAlpha(value, true),
-            PageNumberFormat.LowerLetter => ToAlpha(value, false),
-            _ => value.ToString(CultureInfo.InvariantCulture)
-        };
-    }
-
-    private static string ToAlpha(int value, bool upper)
-    {
-        if (value <= 0)
-        {
-            return value.ToString(CultureInfo.InvariantCulture);
-        }
-
-        var builder = new StringBuilder();
-        var remaining = value - 1;
-        while (remaining >= 0)
-        {
-            var rem = remaining % 26;
-            var ch = (char)('A' + rem);
-            builder.Insert(0, ch);
-            remaining = remaining / 26 - 1;
-        }
-
-        var result = builder.ToString();
-        return upper ? result : result.ToLowerInvariant();
-    }
-
-    private static string ToRoman(int value, bool upper)
-    {
-        if (value <= 0)
-        {
-            return value.ToString(CultureInfo.InvariantCulture);
-        }
-
-        var map = new (int Value, string Symbol)[]
-        {
-            (1000, "M"),
-            (900, "CM"),
-            (500, "D"),
-            (400, "CD"),
-            (100, "C"),
-            (90, "XC"),
-            (50, "L"),
-            (40, "XL"),
-            (10, "X"),
-            (9, "IX"),
-            (5, "V"),
-            (4, "IV"),
-            (1, "I")
-        };
-
-        var remaining = value;
-        var builder = new StringBuilder();
-        foreach (var (mapValue, mapSymbol) in map)
-        {
-            while (remaining >= mapValue)
-            {
-                builder.Append(mapSymbol);
-                remaining -= mapValue;
-            }
-        }
-
-        var result = builder.ToString();
-        return upper ? result : result.ToLowerInvariant();
     }
 
     private static bool TryBuildSequenceText(
@@ -1245,6 +1254,16 @@ public static class DocumentFieldUpdater
         }
 
         return false;
+    }
+
+    private enum FieldBuildOutcome
+    {
+        Skipped,
+        Updated,
+        Locked,
+        Unsupported,
+        MissingReference,
+        EvaluationFailed
     }
 
     private readonly record struct FieldSpan(
