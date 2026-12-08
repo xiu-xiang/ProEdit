@@ -120,6 +120,44 @@ public sealed class TableGridInvariantTests
     }
 
     [Fact]
+    public async Task InsertRowAndUndo_ResolveBookmarkInItsOriginalCell()
+    {
+        var harness = CreateHarness(CreateTable(new[] { "AB" }, new[] { "CD" }));
+        var cell = harness.Table.Rows[0].Cells[0];
+        var paragraph = cell.Paragraphs[0];
+        paragraph.Inlines.Add(new RunInline("A"));
+        paragraph.Inlines.Add(new BookmarkStartInline(1, "CellTarget"));
+        paragraph.Inlines.Add(new BookmarkEndInline(1));
+        paragraph.Inlines.Add(new RunInline("B"));
+        harness.Session.RefreshLayout();
+        SetCaret(harness, cell);
+
+        // 通过正式表格命令插行，书签位置随原单元格移动。
+        Assert.True(await harness.Router.ExecuteAsync(EditorTableCommandIds.Rows.InsertAbove));
+        Assert.True(DocumentBookmarkIndex.TryFindBodyPosition(harness.Document, "CellTarget", out var moved));
+        Assert.Equal(new TextPosition(1, 1), moved);
+        Assert.Same(paragraph, harness.Document.GetParagraph(moved.ParagraphIndex));
+
+        await harness.History.UndoAsync();
+        Assert.True(DocumentBookmarkIndex.TryFindBodyPosition(harness.Document, "CellTarget", out var restored));
+        Assert.Equal(new TextPosition(0, 1), restored);
+    }
+
+    [Fact]
+    public void HyperlinkHitTest_UsesTheClickedColumnOnASharedRow()
+    {
+        var table = CreateTable(new[] { "Left", "Right" });
+        var paragraph = table.Rows[0].Cells[1].Paragraphs[0];
+        paragraph.Inlines.Add(new RunInline("Right") { Hyperlink = new HyperlinkInfo(null, "Target", null) });
+        var harness = CreateHarness(table);
+        var line = harness.Session.Layout.Lines.First(item => item.ParagraphIndex == 1 && item.IsInTable);
+
+        // 右列和左列的行高重叠，命中仍应根据横向位置选对列。
+        var hit = harness.Session.FindHyperlinkAtPoint(line.X + line.Runs[0].Width / 3, line.Y + line.LineHeight / 2);
+        Assert.Equal("Target", hit?.Anchor);
+    }
+
+    [Fact]
     public async Task InsertColumn_NextToMergedSpan_KeepsGridValid()
     {
         var harness = CreateHarness(CreateTable(
@@ -158,6 +196,26 @@ public sealed class TableGridInvariantTests
         Assert.Same(outer, remaining);
         Assert.DoesNotContain(inner, remaining.Rows[0].Cells[0].Blocks);
         Assert.Contains(remaining.Rows[0].Cells[0].Blocks, block => block is ParagraphBlock paragraph && GetText(paragraph) == "Outer");
+    }
+
+    [Fact]
+    public async Task StructuralCommands_AreUnavailable_WhenTrackChangesEnabled()
+    {
+        var harness = CreateHarness(CreateTable(
+            new[] { "A", "B" }));
+        var table = harness.Table;
+        harness.Document.TrackChangesEnabled = true;
+        SetCaret(harness, table.Rows[0].Cells[0]);
+        harness.Session.SelectTableRange(new TableSelectionRange(table, 0, 0, 0, 1));
+
+        Assert.False(await harness.Router.ExecuteAsync(EditorTableCommandIds.Rows.InsertBelow));
+        Assert.False(await harness.Router.ExecuteAsync(EditorTableCommandIds.Columns.InsertRight));
+        Assert.False(await harness.Router.ExecuteAsync(EditorTableCommandIds.Merge.Cells));
+        Assert.False(await harness.Router.ExecuteAsync(EditorTableCommandIds.Delete.Table));
+
+        Assert.Single(table.Rows);
+        Assert.Equal(2, table.Rows[0].Cells.Count);
+        Assert.Equal(new[] { "A", "B" }, table.Rows[0].Cells.Select(GetCellText).ToArray());
     }
 
     private static TableHarness CreateHarness(TableBlock table)

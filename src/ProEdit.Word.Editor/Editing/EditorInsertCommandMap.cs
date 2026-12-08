@@ -1,4 +1,4 @@
-﻿﻿﻿using System.Globalization;
+﻿﻿﻿﻿using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
 using ProEdit.Documents;
@@ -28,7 +28,6 @@ public sealed class EditorInsertCommandMap
     private const float DefaultTableBorderThickness = 1f;
     private const float DefaultTableCellPadding = 4f;
     private const string DefaultSymbol = "\u03A9";
-    private const string DefaultHyperlink = "https://example.com";
 
     private readonly EditorCommandRouterAdapter _router;
     private readonly IEditorMutableSession _session;
@@ -44,7 +43,7 @@ public sealed class EditorInsertCommandMap
         _router = router ?? throw new ArgumentNullException(nameof(router));
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _services = services ?? throw new ArgumentNullException(nameof(services));
-        _bookmarkCounter = FindNextBookmarkId(session.Document);
+        _bookmarkCounter = 1;
         _contentControlCounter = FindNextContentControlId(session.Document);
     }
 
@@ -97,8 +96,10 @@ public sealed class EditorInsertCommandMap
 
     private void RegisterLinksCommands()
     {
-        _router.RegisterAction(EditorInsertCommandIds.Links.Hyperlink, (_, payload) => InsertHyperlink(payload), (context, _) => HasParagraphs(context));
-        _router.RegisterAction(EditorInsertCommandIds.Links.Bookmark, (_, payload) => InsertBookmark(payload), (context, _) => HasParagraphs(context));
+        _router.RegisterAction(EditorInsertCommandIds.Links.Hyperlink, (_, payload) => InsertHyperlink(payload), (context, payload) =>
+            HasParagraphs(context) && payload is EditorHyperlinkInsertRequest request && CanInsertHyperlink(request));
+        _router.RegisterAction(EditorInsertCommandIds.Links.Bookmark, (_, payload) => InsertBookmark(payload), (context, payload) =>
+            HasParagraphs(context) && CanInsertBookmark(payload));
         _router.RegisterAction(EditorInsertCommandIds.Links.CrossReference, (_, payload) => InsertCrossReference(payload), (context, _) => HasParagraphs(context));
     }
 
@@ -439,12 +440,13 @@ public sealed class EditorInsertCommandMap
 
     private void InsertHyperlink(object? payload)
     {
-        EditorHyperlinkInsertRequest request = payload is EditorHyperlinkInsertRequest provided
-            ? provided
-            : new EditorHyperlinkInsertRequest(DefaultHyperlink, null, null, null);
+        if (payload is not EditorHyperlinkInsertRequest request || !CanInsertHyperlink(request))
+        {
+            return;
+        }
 
         var displayText = string.IsNullOrWhiteSpace(request.DisplayText)
-            ? (string.IsNullOrWhiteSpace(request.Uri) ? "Link" : request.Uri)
+            ? (string.IsNullOrWhiteSpace(request.Uri) ? request.Anchor! : request.Uri)
             : request.DisplayText;
 
         var hyperlinkStyle = new TextStyleProperties
@@ -460,19 +462,51 @@ public sealed class EditorInsertCommandMap
         _session.InsertInline(run);
     }
 
+    private static bool CanInsertHyperlink(EditorHyperlinkInsertRequest request)
+    {
+        return string.IsNullOrWhiteSpace(request.Uri)
+            ? !string.IsNullOrWhiteSpace(request.Anchor)
+            : EditorHyperlinkPolicy.TryGetExternalUri(request.Uri, out _);
+    }
+
     private void InsertBookmark(object? payload)
     {
-        var name = payload is EditorBookmarkInsertRequest provided && !string.IsNullOrWhiteSpace(provided.Name)
-            ? provided.Name
-            : $"Bookmark{_bookmarkCounter}";
-        var id = _bookmarkCounter++;
-        var inlines = new Inline[]
+        var starts = DocumentBookmarkIndex.GetStarts(_session.Document).ToArray();
+        var usedIds = starts.Select(start => start.Id).ToHashSet();
+        var usedNames = starts.Select(start => start.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // 粘贴或撤销后模型可能包含新编号，名称与编号都以当前文档为准。
+        var name = payload is EditorBookmarkInsertRequest provided ? provided.Name.Trim() : null;
+        while (usedIds.Contains(_bookmarkCounter) || (name is null && usedNames.Contains($"Bookmark{_bookmarkCounter}")))
         {
-            new BookmarkStartInline(id, name),
-            new RunInline(name),
-            new BookmarkEndInline(id)
-        };
-        _session.InsertInlines(inlines);
+            _bookmarkCounter++;
+        }
+        var id = _bookmarkCounter++;
+        name ??= $"Bookmark{id}";
+        EditorBookmarkAnchors.Insert(_session.Document, _session.Selection.Normalize(), id, name);
+        _session.RefreshLayout();
+    }
+
+    private bool CanInsertBookmark(object? payload)
+    {
+        if (_session.SelectedTableCells.Count > 0 || _session.SelectionRanges.Count > 1)
+        {
+            return false;
+        }
+
+        if (payload is null)
+        {
+            return true;
+        }
+        if (payload is not EditorBookmarkInsertRequest request || string.IsNullOrWhiteSpace(request.Name))
+        {
+            return false;
+        }
+
+        var name = request.Name.Trim();
+        return name.Length <= 40 && (char.IsLetter(name[0]) || name[0] == '_')
+            && name.All(c => char.IsLetterOrDigit(c) || c == '_')
+            && !DocumentBookmarkIndex.GetStarts(_session.Document)
+                .Any(start => string.Equals(start.Name, name, StringComparison.OrdinalIgnoreCase));
     }
 
     private void InsertCrossReference(object? payload)
@@ -1431,60 +1465,6 @@ public sealed class EditorInsertCommandMap
                 maxId = Math.Max(maxId, start.Properties.Id.Value);
             }
         }
-    }
-
-    private static int FindNextBookmarkId(Document document)
-    {
-        var maxId = 0;
-        ScanBookmarks(document.Blocks, ref maxId);
-        ScanBookmarks(document.Header.Blocks, ref maxId);
-        ScanBookmarks(document.Footer.Blocks, ref maxId);
-        ScanBookmarks(document.FirstHeader.Blocks, ref maxId);
-        ScanBookmarks(document.FirstFooter.Blocks, ref maxId);
-        ScanBookmarks(document.EvenHeader.Blocks, ref maxId);
-        ScanBookmarks(document.EvenFooter.Blocks, ref maxId);
-
-        return maxId + 1;
-    }
-
-    private static void ScanBookmarks(IEnumerable<Block> blocks, ref int maxId)
-    {
-        foreach (var block in blocks)
-        {
-            if (block is ParagraphBlock paragraph)
-            {
-                maxId = Math.Max(maxId, FindBookmarkMax(paragraph));
-                continue;
-            }
-
-            if (block is TableBlock table)
-            {
-                foreach (var row in table.Rows)
-                {
-                    foreach (var cell in row.Cells)
-                    {
-                        foreach (var paragraphInCell in cell.Paragraphs)
-                        {
-                            maxId = Math.Max(maxId, FindBookmarkMax(paragraphInCell));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private static int FindBookmarkMax(ParagraphBlock paragraph)
-    {
-        var max = 0;
-        foreach (var inline in paragraph.Inlines)
-        {
-            if (inline is BookmarkStartInline bookmarkStart)
-            {
-                max = Math.Max(max, bookmarkStart.Id);
-            }
-        }
-
-        return max;
     }
 
     private static ChartModel BuildSampleChartModel(EditorChartInsertRequest request)

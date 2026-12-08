@@ -4,7 +4,7 @@ using ProEdit.Primitives;
 
 namespace ProEdit.Editing;
 
-public sealed class EditorProofingService : IProofingService, IProofingSpanProvider, IProofingToggleService, IDisposable
+public sealed class EditorProofingService : IProofingService, IProofingSpanProvider, IProofingToggleService, IProofingCapabilityService, IDisposable
 {
     private static readonly DocColor SpellingUnderlineColor = new DocColor(204, 0, 0);
     private static readonly DocColor GrammarUnderlineColor = new DocColor(0, 102, 204);
@@ -170,6 +170,25 @@ public sealed class EditorProofingService : IProofingService, IProofingSpanProvi
 
             return count;
         }
+    }
+
+    public bool IsSpellingAvailable(string? language)
+    {
+        var resolved = ResolveLanguage(language);
+        var profile = _profiles.ResolveProfile(resolved);
+        if (profile.SpellEngine is NullSpellEngine)
+        {
+            return false;
+        }
+
+        return profile.DictionaryRegistry.TryGetDictionary(resolved, out _);
+    }
+
+    public IReadOnlyList<string> GetSpellingLanguages()
+    {
+        var resolved = ResolveLanguage(null);
+        var profile = _profiles.ResolveProfile(resolved);
+        return profile.DictionaryRegistry.RegisteredLanguages;
     }
 
     public void AddToUserDictionary(string word, string? language = null)
@@ -549,6 +568,12 @@ public sealed class EditorProofingService : IProofingService, IProofingSpanProvi
                 includeStyle,
                 cancellationToken)
             .ConfigureAwait(false);
+        // 异步引擎返回后若段落文字已变化，丢弃过期结果，避免建议落到新文本。
+        if (!string.Equals(DocumentEditHelpers.GetParagraphText(paragraph), text, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         var diagnostics = new List<ProofingDiagnostic>(matches.Count);
         var spans = new List<ProofingUnderlineSpan>(matches.Count);
 

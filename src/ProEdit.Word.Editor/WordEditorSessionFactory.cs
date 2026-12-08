@@ -11,10 +11,10 @@ namespace ProEdit.Word.Editor;
 public sealed class WordEditorSessionFactory : IEditorSessionFactory
 {
     /// <summary>创建具体的编辑器会话。</summary>
-    public EditorController CreateController(ITextMeasurer measurer, Document? document = null)
+    public EditorController CreateController(ITextMeasurer measurer, Document? document = null, DocumentStoryId? storyId = null)
     {
         ArgumentNullException.ThrowIfNull(measurer);
-        return new EditorController(measurer, document);
+        return new EditorController(measurer, document, storyId);
     }
 
     /// <inheritdoc />

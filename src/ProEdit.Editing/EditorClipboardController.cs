@@ -1,4 +1,4 @@
-﻿﻿﻿using System.Globalization;
+﻿﻿﻿﻿﻿using System.Globalization;
 using System.Text;
 using ProEdit.Documents;
 
@@ -446,6 +446,7 @@ public sealed class EditorClipboardController
         // 在资源合并前校验目标合并格边界，失败时不留下半次粘贴产生的样式变更。
         var tablePaste = blocks.Count == 1 && blocks[0] is TableBlock sourceTable &&
             TableClipboardPaste.TryPaste(_session, sourceTable, validateOnly: true);
+        DocumentBookmarkIndex.RemapClipboardBookmarks(blocks, _session.Document);
 
         if (mode == ClipboardPasteMode.MatchDestination)
         {
@@ -514,6 +515,16 @@ public sealed class EditorClipboardController
             var inlineStart = position;
             var inlineEnd = position + length;
             position = inlineEnd;
+
+            if (inline is BookmarkStartInline or BookmarkEndInline)
+            {
+                // 选区与书签边界重合时复制零宽标记，粘贴时再过滤不完整的标记对。
+                if (inlineStart >= startOffset && inlineStart <= endOffset)
+                {
+                    fragment.Inlines.Add(DocumentClone.CloneInline(inline));
+                }
+                continue;
+            }
 
             if (inlineEnd <= startOffset || inlineStart >= endOffset)
             {

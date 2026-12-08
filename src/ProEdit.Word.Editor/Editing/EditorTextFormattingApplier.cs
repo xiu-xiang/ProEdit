@@ -35,7 +35,6 @@ internal sealed class EditorTextFormattingApplier
 
         var selection = _session.Selection.Normalize();
         var trackChanges = !selection.IsEmpty && _session.Document.TrackChangesEnabled;
-        RevisionInfo? revision = null;
         var changed = false;
         if (_session.SelectedTableCells.Count > 0)
         {
@@ -45,14 +44,14 @@ internal sealed class EditorTextFormattingApplier
                 var range = selected.Normalize();
                 changed |= range.IsEmpty
                     ? ApplyToCaret(range.Start, apply, clearFormatting)
-                    : ApplyToRange(range, apply, clearFormatting, trackChanges, ref revision);
+                    : ApplyToRange(range, apply, clearFormatting, trackChanges);
             }
         }
         else
         {
             changed = selection.IsEmpty
                 ? ApplyToCaret(selection.Start, apply, clearFormatting)
-                : ApplyToRange(selection, apply, clearFormatting, trackChanges, ref revision);
+                : ApplyToRange(selection, apply, clearFormatting, trackChanges);
         }
 
         if (changed)
@@ -65,6 +64,22 @@ internal sealed class EditorTextFormattingApplier
 
     private bool ApplyToCaret(TextPosition caret, Action<TextStyleProperties> apply, bool clearFormatting)
     {
+        var paragraphCount = _session.GetParagraphCountFast();
+        if (paragraphCount == 0)
+        {
+            return false;
+        }
+
+        var caretParagraph = _session.GetParagraphFast(Math.Clamp(caret.ParagraphIndex, 0, paragraphCount - 1));
+        if (DocumentEditHelpers.TryFindContentControlAtOffset(
+                caretParagraph,
+                Math.Clamp(caret.Offset, 0, DocumentEditHelpers.GetParagraphLength(caretParagraph)),
+                out var lockedProperties)
+            && DocumentEditHelpers.IsContentControlContentLocked(lockedProperties))
+        {
+            return false;
+        }
+
         // 空选区格式化只记录待定输入属性，不改变已有文字。
         if (_session is IEditorTypingStyleSession typing
             && caret.ParagraphIndex == _session.Caret.ParagraphIndex
@@ -73,7 +88,6 @@ internal sealed class EditorTextFormattingApplier
             return typing.ApplyTypingStyle(clearFormatting ? static style => ClearStyle(style) : apply);
         }
 
-        var paragraphCount = _session.GetParagraphCountFast();
         var paragraphIndex = Math.Clamp(caret.ParagraphIndex, 0, paragraphCount - 1);
         var paragraph = _session.GetParagraphFast(paragraphIndex);
         EnsureParagraphInlines(paragraph);
@@ -126,8 +140,7 @@ internal sealed class EditorTextFormattingApplier
         TextRange range,
         Action<TextStyleProperties> apply,
         bool clearFormatting,
-        bool trackChanges,
-        ref RevisionInfo? revision)
+        bool trackChanges)
     {
         var paragraphCount = _session.GetParagraphCountFast();
         var startIndex = Math.Clamp(range.Start.ParagraphIndex, 0, paragraphCount - 1);
@@ -152,12 +165,27 @@ internal sealed class EditorTextFormattingApplier
                 continue;
             }
 
+            if (DocumentEditHelpers.RangeIntersectsLockedContentControl(paragraph, startOffset, endOffset))
+            {
+                continue;
+            }
+
+            // 修改前记录原格式，拒绝格式修订时按段内偏移恢复。
+            // 纯文本段落需先展开内联，否则无法捕获原 run 样式。
+            EnsureParagraphInlines(paragraph);
+            var snapshots = trackChanges ? CaptureRunFormats(paragraph, startOffset, endOffset) : null;
             var paragraphChanged = ApplyToParagraphRange(paragraph, startOffset, endOffset, apply, clearFormatting);
             if (paragraphChanged && trackChanges)
             {
-                revision ??= EditorRevisionHelper.CreateRevision(_session.Document, RevisionKind.Insert);
+                // 每段独立成一条格式修订，避免跨段快照的段落索引漂移。
+                var revision = EditorRevisionHelper.CreateRevision(_session.Document, RevisionKind.FormatChange);
                 if (revision is not null)
                 {
+                    if (snapshots is not null)
+                    {
+                        revision.FormatSnapshots.AddRange(snapshots);
+                    }
+
                     paragraphChanged = DocumentEditHelpers.WrapRangeWithRevisionMarkers(paragraph, startOffset, endOffset, revision)
                                        || paragraphChanged;
                 }
@@ -167,6 +195,42 @@ internal sealed class EditorTextFormattingApplier
         }
 
         return changed;
+    }
+
+    private static List<RevisionFormatSnapshot> CaptureRunFormats(
+        ParagraphBlock paragraph,
+        int startOffset,
+        int endOffset)
+    {
+        var snapshots = new List<RevisionFormatSnapshot>();
+        var position = 0;
+        foreach (var inline in paragraph.Inlines)
+        {
+            var length = DocumentEditHelpers.GetInlineLength(inline);
+            var inlineStart = position;
+            var inlineEnd = position + length;
+            position = inlineEnd;
+            if (inline is not RunInline run || inlineEnd <= startOffset || inlineStart >= endOffset)
+            {
+                continue;
+            }
+
+            var sliceStart = Math.Max(startOffset, inlineStart);
+            var sliceEnd = Math.Min(endOffset, inlineEnd);
+            if (sliceEnd <= sliceStart)
+            {
+                continue;
+            }
+
+            snapshots.Add(new RevisionFormatSnapshot
+            {
+                StartOffset = sliceStart,
+                Length = sliceEnd - sliceStart,
+                Style = run.Style?.Clone()
+            });
+        }
+
+        return snapshots;
     }
 
     private bool ApplyToParagraphRange(

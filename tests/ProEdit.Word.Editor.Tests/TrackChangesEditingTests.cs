@@ -48,4 +48,53 @@ public sealed class TrackChangesEditingTests
         var revision = Assert.Single(document.Revisions.Timeline);
         Assert.Equal(RevisionKind.Delete, revision.Kind);
     }
+
+    [Fact]
+    public void ConsecutiveTyping_SameAuthor_MergesIntoOneRevision()
+    {
+        var document = new Document { TrackChangesEnabled = true, RevisionAuthorOverride = "Alice" };
+        var session = new EditorController(new EditorTestTextMeasurer(), document);
+
+        session.InsertText("a");
+        session.InsertText("b");
+        session.InsertText("c");
+
+        var paragraph = document.GetParagraph(0);
+        Assert.Equal("abc", DocumentEditHelpers.GetParagraphText(paragraph));
+        Assert.Single(document.Revisions.Timeline);
+        Assert.Single(paragraph.Inlines.OfType<RevisionStartInline>());
+        Assert.Single(paragraph.Inlines.OfType<RevisionEndInline>());
+    }
+
+    [Fact]
+    public void ConsecutiveTyping_DifferentAuthor_StartsNewRevision()
+    {
+        var document = new Document { TrackChangesEnabled = true, RevisionAuthorOverride = "Alice" };
+        var session = new EditorController(new EditorTestTextMeasurer(), document);
+        session.InsertText("a");
+
+        document.RevisionAuthorOverride = "Bob";
+        session.InsertText("b");
+
+        var paragraph = document.GetParagraph(0);
+        Assert.Equal("ab", DocumentEditHelpers.GetParagraphText(paragraph));
+        Assert.Equal(2, document.Revisions.Timeline.Count);
+        Assert.Equal(2, paragraph.Inlines.OfType<RevisionStartInline>().Count());
+        Assert.Equal("Bob", document.Revisions.Timeline[^1].Author);
+    }
+
+    [Fact]
+    public void TypingAtLeftBoundary_MergesWithExistingInsertion()
+    {
+        var document = new Document { TrackChangesEnabled = true, RevisionAuthorOverride = "Alice" };
+        var session = new EditorController(new EditorTestTextMeasurer(), document);
+        session.InsertText("bc");
+        session.SetSelection(new TextRange(new TextPosition(0, 0), new TextPosition(0, 0)));
+        session.InsertText("a");
+
+        var paragraph = document.GetParagraph(0);
+        Assert.Equal("abc", DocumentEditHelpers.GetParagraphText(paragraph));
+        Assert.Single(document.Revisions.Timeline);
+        Assert.Single(paragraph.Inlines.OfType<RevisionStartInline>());
+    }
 }

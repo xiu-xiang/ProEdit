@@ -8,7 +8,7 @@ using ProEdit.Editing;
 
 namespace ProEdit.Word.Editor;
 
-public sealed class EditorController : IEditorMutableSession, IEditorTableSelectionSession, IEditorWordNavigationSession, IEditorBatchEdit, IEditorDirectTextEdit, IContentControlInteractionSession, IEditorLayoutRefreshService, IProofingSpanProviderHost, IEditorChangeInfo, IEditorTypingStyleSession
+public sealed class EditorController : IEditorMutableSession, IEditorTableSelectionSession, IEditorWordNavigationSession, IEditorBatchEdit, IEditorDirectTextEdit, IContentControlInteractionSession, IEditorLayoutRefreshService, IProofingSpanProviderHost, IEditorChangeInfo, IEditorTypingStyleSession, IEditorPositionMapSource, IEditorPositionMapPublisher
 {
     private readonly EditorLayoutService _layoutService;
     private readonly EditorSelectionService _selectionService;
@@ -41,11 +41,18 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
     public int? LastDirtyParagraphIndex { get; private set; }
 
     public event EventHandler? Changed;
+    /// <inheritdoc />
+    public DocumentStoryId StoryId { get; }
+    /// <inheritdoc />
+    public event Action<DocumentPositionMap>? PositionsMapped;
+    /// <inheritdoc />
+    public event Action<DocumentStoryId>? PositionsInvalidated;
 
-    public EditorController(ITextMeasurer measurer, Document? document = null)
+    public EditorController(ITextMeasurer measurer, Document? document = null, DocumentStoryId? storyId = null)
     {
         var textMeasurer = measurer ?? throw new ArgumentNullException(nameof(measurer));
         Document = document ?? new Document();
+        StoryId = storyId ?? new DocumentStoryId(Document);
         _layoutService = new EditorLayoutService(Document, textMeasurer);
         _selectionService = new EditorSelectionService(Document, _layoutService, textMeasurer);
         _layoutService.LayoutChanged += OnLayoutChanged;
@@ -94,9 +101,21 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         return _selectionService.TryGetCaretPoint(position, out point, out lineIndex);
     }
 
+    /// <summary>获取位置命中的超链接，保留调用前的选区。</summary>
+    public HyperlinkInfo? FindHyperlinkAtPoint(float x, float y)
+    {
+        return _selectionService.FindHyperlinkAtPoint(x, y);
+    }
+
+    /// <summary>获取位置命中的脚注或尾注引用，保留调用前的选区。</summary>
+    public NoteReferenceHit? FindNoteReferenceAtPoint(float x, float y)
+    {
+        return _selectionService.FindNoteReferenceAtPoint(x, y);
+    }
+
     public void InsertText(string text)
     {
-        if (string.IsNullOrEmpty(text))
+        if (string.IsNullOrEmpty(text) || IsContentControlEditBlockedAtCaret())
         {
             return;
         }
@@ -104,6 +123,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         var dirtyParagraphIndex = GetDirtyParagraphIndex();
         DeleteSelectionIfAny();
 
+        var insertion = Caret;
         var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
         var applyPendingStyle = TryResolvePendingTypingStyle(out var pendingStyle, out var pendingStyleId);
         if (Document.TrackChangesEnabled)
@@ -136,6 +156,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         }
 
         Reflow(dirtyParagraphIndex);
+        PublishPositionMap(insertion, insertion, new TextPosition(insertion.ParagraphIndex, insertion.Offset + text.Length));
     }
 
     /// <inheritdoc />
@@ -146,7 +167,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
     {
         ArgumentNullException.ThrowIfNull(apply);
         var paragraphCount = this.GetParagraphCountFast();
-        if (paragraphCount <= 0)
+        if (paragraphCount <= 0 || IsContentControlEditBlockedAtCaret())
         {
             return false;
         }
@@ -281,8 +302,8 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             else
             {
                 // 在 run 中间插入：保留左右既有文字与原样式，新文字使用待定样式。
-                var before = new RunInline(run.Text.SliceBuffer(0, insertAt), run.Style?.Clone()) { StyleId = run.StyleId };
-                var after = new RunInline(run.Text.SliceBuffer(insertAt, run.Text.Length - insertAt), run.Style?.Clone()) { StyleId = run.StyleId };
+                var before = new RunInline(run.Text.SliceBuffer(0, insertAt), run.Style?.Clone()) { StyleId = run.StyleId, Hyperlink = run.Hyperlink };
+                var after = new RunInline(run.Text.SliceBuffer(insertAt, run.Text.Length - insertAt), run.Style?.Clone()) { StyleId = run.StyleId, Hyperlink = run.Hyperlink };
                 paragraph.Inlines.RemoveAt(position.Index);
                 paragraph.Inlines.Insert(position.Index, before);
                 paragraph.Inlines.Insert(position.Index + 1, newRun);
@@ -354,7 +375,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
     public void InsertTextAt(TextPosition position, ReadOnlySpan<char> text)
     {
-        if (text.IsEmpty)
+        if (text.IsEmpty || IsContentControlEditBlockedAt(position))
         {
             return;
         }
@@ -410,33 +431,11 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         if (startIndex == endIndex)
         {
             var paragraph = Document.GetParagraph(startIndex);
-            DeleteRangeInParagraph(paragraph, normalized.Start.Offset, normalized.End.Offset);
+            DeleteTextRangeAndMap(paragraph, normalized);
         }
         else
         {
-            var startLocation = Document.GetParagraphLocation(startIndex);
-            var endLocation = Document.GetParagraphLocation(endIndex);
-            var startParagraph = startLocation.Paragraph;
-            var endParagraph = endLocation.Paragraph;
-            var startLength = DocumentEditHelpers.GetParagraphLength(startParagraph);
-            DeleteRangeInParagraph(startParagraph, normalized.Start.Offset, startLength);
-            DeleteRangeInParagraph(endParagraph, 0, normalized.End.Offset);
-            if (startLocation.IsSameContainer(endLocation))
-            {
-                AppendParagraphContent(startParagraph, endParagraph);
-
-                for (var i = endIndex; i > startIndex; i--)
-                {
-                    Document.RemoveParagraphAt(i);
-                }
-            }
-            else
-            {
-                for (var i = endIndex - 1; i > startIndex; i--)
-                {
-                    Document.RemoveParagraphAt(i);
-                }
-            }
+            DeleteAcrossParagraphs(normalized);
         }
 
         Reflow(Math.Min(startIndex, endIndex));
@@ -494,6 +493,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         var dirtyParagraphIndex = GetDirtyParagraphIndex();
         DeleteSelectionIfAny();
 
+        var split = Caret;
         var location = Document.GetParagraphLocation(Caret.ParagraphIndex);
         var paragraph = location.Paragraph;
         var offset = Caret.Offset;
@@ -531,6 +531,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         Reflow(dirtyParagraphIndex);
         var targetIndex = moveCaretToNextParagraph ? Caret.ParagraphIndex + 1 : Caret.ParagraphIndex;
         _selectionService.SetCaret(new TextPosition(targetIndex, 0), false);
+        PublishPositionMap(split, split, new TextPosition(split.ParagraphIndex + 1, 0));
     }
 
     private string? ResolveNextParagraphStyleId(ParagraphBlock paragraph, bool isAtEnd)
@@ -569,6 +570,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         var dirtyParagraphIndex = GetDirtyParagraphIndex();
         DeleteSelectionIfAny();
 
+        var insertion = Caret;
         var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
         var offset = Caret.Offset;
         if (Document.TrackChangesEnabled)
@@ -582,6 +584,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         var length = DocumentEditHelpers.GetInlineLength(inline);
         _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, offset + length), false);
         Reflow(dirtyParagraphIndex);
+        PublishPositionMap(insertion, insertion, new TextPosition(insertion.ParagraphIndex, offset + length));
     }
 
     public void InsertInlines(IReadOnlyList<Inline> inlines)
@@ -594,6 +597,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         var dirtyParagraphIndex = GetDirtyParagraphIndex();
         DeleteSelectionIfAny();
 
+        var insertion = Caret;
         var paragraph = this.GetParagraphFast(Caret.ParagraphIndex);
         var offset = Caret.Offset;
         var totalLength = GetInlineRangeLength(inlines);
@@ -607,6 +611,7 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         }
         _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, offset + totalLength), false);
         Reflow(dirtyParagraphIndex);
+        PublishPositionMap(insertion, insertion, new TextPosition(insertion.ParagraphIndex, offset + totalLength));
     }
 
     public void InsertBlock(Block block)
@@ -682,6 +687,11 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
                 var start = GraphemeNavigator.PreviousBoundary(
                     DocumentEditHelpers.GetParagraphText(paragraph),
                     Caret.Offset);
+                if (IsContentControlEditBlocked(new TextRange(new TextPosition(Caret.ParagraphIndex, start), Caret)))
+                {
+                    return;
+                }
+
                 MarkDeletionRange(paragraph, start, Caret.Offset);
                 _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, start), false);
                 Reflow(dirtyParagraphIndex);
@@ -705,7 +715,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             var start = GraphemeNavigator.PreviousBoundary(
                 DocumentEditHelpers.GetParagraphText(paragraph),
                 Caret.Offset);
-            DeleteRangeInParagraph(paragraph, start, Caret.Offset);
+            if (IsContentControlEditBlocked(new TextRange(new TextPosition(Caret.ParagraphIndex, start), Caret)))
+            {
+                return;
+            }
+
+            DeleteTextRangeAndMap(paragraph, new TextRange(new TextPosition(Caret.ParagraphIndex, start), Caret));
             _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex, start), false);
             Reflow(dirtyParagraphIndex);
             return;
@@ -724,10 +739,13 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
             var current = currentLocation.Paragraph;
             var newOffset = DocumentEditHelpers.GetParagraphLength(previous);
+            var oldStartOfCurrent = new TextPosition(Caret.ParagraphIndex, 0);
+            var join = new TextPosition(Caret.ParagraphIndex - 1, newOffset);
             AppendParagraphContent(previous, current);
             Document.RemoveParagraphAt(currentLocation);
             _selectionService.SetCaret(new TextPosition(Caret.ParagraphIndex - 1, newOffset), false);
             Reflow(Caret.ParagraphIndex - 1);
+            PublishPositionMap(join, oldStartOfCurrent, join);
         }
     }
 
@@ -749,6 +767,11 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
                 var end = GraphemeNavigator.NextBoundary(
                     DocumentEditHelpers.GetParagraphText(paragraph),
                     Caret.Offset);
+                if (IsContentControlEditBlocked(new TextRange(Caret, new TextPosition(Caret.ParagraphIndex, end))))
+                {
+                    return;
+                }
+
                 MarkDeletionRange(paragraph, Caret.Offset, end);
                 Reflow(dirtyParagraphIndex);
             }
@@ -766,7 +789,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             var end = GraphemeNavigator.NextBoundary(
                 DocumentEditHelpers.GetParagraphText(paragraph),
                 Caret.Offset);
-            DeleteRangeInParagraph(paragraph, Caret.Offset, end);
+            if (IsContentControlEditBlocked(new TextRange(Caret, new TextPosition(Caret.ParagraphIndex, end))))
+            {
+                return;
+            }
+
+            DeleteTextRangeAndMap(paragraph, new TextRange(Caret, new TextPosition(Caret.ParagraphIndex, end)));
             Reflow(dirtyParagraphIndex);
             return;
         }
@@ -781,9 +809,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             }
 
             var next = nextLocation.Paragraph;
+            var join = Caret;
+            var oldStartOfNext = new TextPosition(join.ParagraphIndex + 1, 0);
             AppendParagraphContent(paragraph, next);
             Document.RemoveParagraphAt(nextLocation);
             Reflow(dirtyParagraphIndex);
+            PublishPositionMap(join, oldStartOfNext, join);
         }
     }
 
@@ -1185,6 +1216,22 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
     private bool DeleteSelectionIfAny()
     {
+        // 锁定内容的控件范围不允许删除；返回已处理以避免上层继续执行单字删除。
+        if (SelectionRanges.Count > 0)
+        {
+            foreach (var selected in SelectionRanges)
+            {
+                if (IsContentControlEditBlocked(selected.Normalize()))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (!Selection.IsEmpty && IsContentControlEditBlocked(Selection.Normalize()))
+        {
+            return true;
+        }
+
         if (SelectedTableCells.Count > 0)
         {
             // 删除整格选区仅清空选中单元格的内容，保留未选中列及表格结构。
@@ -1222,33 +1269,11 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         if (range.Start.ParagraphIndex == range.End.ParagraphIndex)
         {
             var paragraph = Document.GetParagraph(range.Start.ParagraphIndex);
-            DeleteRangeInParagraph(paragraph, range.Start.Offset, range.End.Offset);
+            DeleteTextRangeAndMap(paragraph, range);
         }
         else
         {
-            var startLocation = Document.GetParagraphLocation(range.Start.ParagraphIndex);
-            var endLocation = Document.GetParagraphLocation(range.End.ParagraphIndex);
-            var startParagraph = startLocation.Paragraph;
-            var endParagraph = endLocation.Paragraph;
-            var startLength = DocumentEditHelpers.GetParagraphLength(startParagraph);
-            DeleteRangeInParagraph(startParagraph, range.Start.Offset, startLength);
-            DeleteRangeInParagraph(endParagraph, 0, range.End.Offset);
-            if (startLocation.IsSameContainer(endLocation))
-            {
-                AppendParagraphContent(startParagraph, endParagraph);
-
-                for (var i = range.End.ParagraphIndex; i > range.Start.ParagraphIndex; i--)
-                {
-                    Document.RemoveParagraphAt(i);
-                }
-            }
-            else
-            {
-                for (var i = range.End.ParagraphIndex - 1; i > range.Start.ParagraphIndex; i--)
-                {
-                    Document.RemoveParagraphAt(i);
-                }
-            }
+            DeleteAcrossParagraphs(range);
         }
 
         _selectionService.SetCaret(new TextPosition(range.Start.ParagraphIndex, range.Start.Offset), false);
@@ -1263,6 +1288,127 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         }
 
         return Selection.Normalize().Start.ParagraphIndex;
+    }
+
+    /// <summary>当前光标或选区是否位于禁止编辑的锁定内容控件中。</summary>
+    private bool IsContentControlEditBlockedAtCaret()
+    {
+        if (!Selection.IsEmpty)
+        {
+            return IsContentControlEditBlocked(Selection.Normalize());
+        }
+
+        return IsContentControlEditBlockedAt(Caret);
+    }
+
+    private bool IsContentControlEditBlockedAt(TextPosition position)
+    {
+        var paragraphCount = this.GetParagraphCountFast();
+        if (paragraphCount == 0)
+        {
+            return false;
+        }
+
+        var paragraph = this.GetParagraphFast(Math.Clamp(position.ParagraphIndex, 0, paragraphCount - 1));
+        var offset = Math.Clamp(position.Offset, 0, DocumentEditHelpers.GetParagraphLength(paragraph));
+        return DocumentEditHelpers.TryFindContentControlAtOffset(paragraph, offset, out var properties)
+               && DocumentEditHelpers.IsContentControlContentLocked(properties);
+    }
+
+    private bool IsContentControlEditBlocked(TextRange range)
+    {
+        var normalized = range.Normalize();
+        if (normalized.IsEmpty)
+        {
+            return IsContentControlEditBlockedAt(normalized.Start);
+        }
+
+        var paragraphCount = this.GetParagraphCountFast();
+        var startIndex = Math.Clamp(normalized.Start.ParagraphIndex, 0, paragraphCount - 1);
+        var endIndex = Math.Clamp(normalized.End.ParagraphIndex, 0, paragraphCount - 1);
+        for (var index = startIndex; index <= endIndex; index++)
+        {
+            var paragraph = this.GetParagraphFast(index);
+            var length = DocumentEditHelpers.GetParagraphLength(paragraph);
+            var start = index == startIndex ? Math.Clamp(normalized.Start.Offset, 0, length) : 0;
+            var end = index == endIndex ? Math.Clamp(normalized.End.Offset, 0, length) : length;
+            if (DocumentEditHelpers.RangeIntersectsLockedContentControl(paragraph, start, end)
+                || DocumentEditHelpers.RangeRemovesLockedContentControl(paragraph, start, end))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void DeleteAcrossParagraphs(TextRange range)
+    {
+        var startIndex = range.Start.ParagraphIndex;
+        var endIndex = range.End.ParagraphIndex;
+        var startLocation = Document.GetParagraphLocation(startIndex);
+        var endLocation = Document.GetParagraphLocation(endIndex);
+        var start = startLocation.Paragraph;
+        var end = endLocation.Paragraph;
+        DeleteRangeInParagraph(start, range.Start.Offset, DocumentEditHelpers.GetParagraphLength(start));
+        DeleteRangeInParagraph(end, 0, range.End.Offset);
+
+        // 中间段落将被移除；依文档顺序将其中的书签与批注范围标记移到删除边界。
+        for (var index = startIndex + 1; index < endIndex; index++)
+        {
+            var middle = Document.GetParagraph(index);
+            // 整段被删除时，其中的批注引用也随内容消失，需移除对应批注线程。
+            RemoveCommentsDeletedByRange(middle, 0, DocumentEditHelpers.GetParagraphLength(middle));
+            foreach (var inline in middle.Inlines)
+            {
+                if (inline is BookmarkStartInline or BookmarkEndInline
+                    or CommentRangeStartInline or CommentRangeEndInline
+                    or CommentReferenceInline)
+                {
+                    EnsureParagraphInlines(start);
+                    start.Inlines.Add(inline);
+                }
+            }
+        }
+
+        var merge = startLocation.IsSameContainer(endLocation);
+        if (merge)
+        {
+            AppendParagraphContent(start, end);
+        }
+
+        var lastRemoved = merge ? endIndex : endIndex - 1;
+        for (var index = lastRemoved; index > startIndex; index--)
+        {
+            Document.RemoveParagraphAt(index);
+        }
+
+        if (merge)
+        {
+            PublishPositionMap(range.Start, range.End, range.Start);
+        }
+    }
+
+    private void DeleteTextRangeAndMap(ParagraphBlock paragraph, TextRange range)
+    {
+        DeleteRangeInParagraph(paragraph, range.Start.Offset, range.End.Offset);
+        PublishPositionMap(range.Start, range.End, range.Start);
+    }
+
+    /// <inheritdoc />
+    public void PublishPositionMap(TextPosition start, TextPosition oldEnd, TextPosition newEnd)
+    {
+        // 样式变化、逻辑修订及无长度变化的操作不发布位置偏移。
+        if (start.CompareTo(oldEnd) != 0 || start.CompareTo(newEnd) != 0)
+        {
+            PositionsMapped?.Invoke(new DocumentPositionMap(StoryId, start, oldEnd, newEnd));
+        }
+    }
+
+    /// <inheritdoc />
+    public void InvalidatePositions()
+    {
+        PositionsInvalidated?.Invoke(StoryId);
     }
 
     private void InsertTextAtPosition(ParagraphBlock paragraph, int offset, string text)
@@ -1295,6 +1441,12 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
 
     private void InsertTextWithRevision(ParagraphBlock paragraph, int offset, string text)
     {
+        // 与相邻的同作者插入修订合并，避免逐字输入产生大量碎片修订。
+        if (TryMergeInsertIntoAdjacentRevision(paragraph, offset, text))
+        {
+            return;
+        }
+
         var revision = EditorRevisionHelper.CreateRevision(Document, RevisionKind.Insert);
         if (revision is null)
         {
@@ -1313,6 +1465,85 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         };
 
         InsertInlineRangeAtPosition(paragraph, offset, inlines, text.Length);
+    }
+
+    /// <summary>
+    /// 在已有插入修订的左/右边界继续输入时复用该修订，保持一个连续修订跨度。
+    /// 仅合并同作者且边界完全贴合的情况，其他位置仍创建新修订。
+    /// </summary>
+    private bool TryMergeInsertIntoAdjacentRevision(ParagraphBlock paragraph, int offset, string text)
+    {
+        if (paragraph.Inlines.Count == 0)
+        {
+            return false;
+        }
+
+        var author = EditorRevisionHelper.ResolveAuthor(Document);
+        var open = new List<(RevisionInfo Revision, int StartIndex, int StartOffset)>();
+        var position = 0;
+        var bestIndex = -1;
+        var bestLength = int.MaxValue;
+
+        for (var index = 0; index < paragraph.Inlines.Count; index++)
+        {
+            var inline = paragraph.Inlines[index];
+            if (inline is RevisionStartInline start && start.Revision.Kind == RevisionKind.Insert)
+            {
+                open.Add((start.Revision, index, position));
+            }
+            else if (inline is RevisionEndInline end && end.Kind == RevisionKind.Insert)
+            {
+                for (var openIndex = open.Count - 1; openIndex >= 0; openIndex--)
+                {
+                    var candidate = open[openIndex];
+                    if (candidate.Revision.Id != end.Id)
+                    {
+                        continue;
+                    }
+
+                    open.RemoveAt(openIndex);
+                    if (!string.Equals(candidate.Revision.Author, author, StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+
+                    var spanLength = position - candidate.StartOffset;
+                    if (spanLength >= bestLength)
+                    {
+                        break;
+                    }
+
+                    if (offset == candidate.StartOffset)
+                    {
+                        // 左边界：插到起始标记之后，仍位于修订内部。
+                        bestIndex = candidate.StartIndex + 1;
+                        bestLength = spanLength;
+                    }
+                    else if (offset == position)
+                    {
+                        // 右边界：插到结束标记之前，仍位于修订内部。
+                        bestIndex = index;
+                        bestLength = spanLength;
+                    }
+
+                    break;
+                }
+            }
+
+            position += DocumentEditHelpers.GetInlineLength(inline);
+        }
+
+        if (bestIndex < 0)
+        {
+            return false;
+        }
+
+        var (style, styleId, hyperlink) = GetAdjacentRunFormatting(paragraph, bestIndex);
+        ShiftFloatingAnchorsOnInsert(paragraph, offset, text.Length);
+        paragraph.Inlines.Insert(bestIndex, new RunInline(text, style) { StyleId = styleId, Hyperlink = hyperlink });
+        MergeAdjacentRuns(paragraph);
+        UpdateParagraphText(paragraph);
+        return true;
     }
 
     private void InsertInlineAtPosition(ParagraphBlock paragraph, int offset, Inline inline)
@@ -1344,8 +1575,8 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             {
                 var beforeText = run.Text.SliceBuffer(0, insertAt);
                 var afterText = run.Text.SliceBuffer(insertAt, run.Text.Length - insertAt);
-                var beforeRun = new RunInline(beforeText, run.Style) { StyleId = run.StyleId };
-                var afterRun = new RunInline(afterText, run.Style) { StyleId = run.StyleId };
+                var beforeRun = new RunInline(beforeText, run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink };
+                var afterRun = new RunInline(afterText, run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink };
                 paragraph.Inlines.RemoveAt(position.Index);
                 paragraph.Inlines.Insert(position.Index, beforeRun);
                 paragraph.Inlines.Insert(position.Index + 1, inline);
@@ -1420,8 +1651,8 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
             {
                 var beforeText = run.Text.SliceBuffer(0, insertAt);
                 var afterText = run.Text.SliceBuffer(insertAt, run.Text.Length - insertAt);
-                var beforeRun = new RunInline(beforeText, run.Style) { StyleId = run.StyleId };
-                var afterRun = new RunInline(afterText, run.Style) { StyleId = run.StyleId };
+                var beforeRun = new RunInline(beforeText, run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink };
+                var afterRun = new RunInline(afterText, run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink };
                 paragraph.Inlines.RemoveAt(position.Index);
                 paragraph.Inlines.Insert(position.Index, beforeRun);
                 paragraph.Inlines.InsertRange(position.Index + 1, inlines);
@@ -1471,23 +1702,21 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         return length;
     }
 
-    private static void ShiftFloatingAnchorsOnInsert(ParagraphBlock paragraph, int offset, int length)
+    private void ShiftFloatingAnchorsOnInsert(ParagraphBlock paragraph, int offset, int length)
     {
         if (length <= 0 || paragraph.FloatingObjects.Count == 0)
         {
             return;
         }
 
+        var start = new TextPosition(0, offset);
+        var map = new DocumentPositionMap(StoryId, start, start, new TextPosition(0, offset + length));
         foreach (var floating in paragraph.FloatingObjects)
         {
-            if (floating.Anchor.AnchorOffset is not { } anchorOffset)
+            if (floating.Anchor.AnchorOffset is { } anchorOffset)
             {
-                continue;
-            }
-
-            if (anchorOffset >= offset)
-            {
-                floating.Anchor.AnchorOffset = anchorOffset + length;
+                // 对象锚点使用右粘附，与正文位置变换应用同一规则。
+                floating.Anchor.AnchorOffset = map.Map(StoryId, new TextPosition(0, anchorOffset), AnchorAffinity.Right).Offset;
             }
         }
     }
@@ -1693,13 +1922,13 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
                 var splitIndex = Math.Clamp(splitOffset - position, 0, runLength);
                 if (splitIndex > 0)
                 {
-                    before.Add(new RunInline(run.Text.SliceBuffer(0, splitIndex), run.Style) { StyleId = run.StyleId });
+                    before.Add(new RunInline(run.Text.SliceBuffer(0, splitIndex), run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink });
                 }
 
                 var afterLength = runLength - splitIndex;
                 if (afterLength > 0)
                 {
-                    after.Add(new RunInline(run.Text.SliceBuffer(splitIndex, afterLength), run.Style) { StyleId = run.StyleId });
+                    after.Add(new RunInline(run.Text.SliceBuffer(splitIndex, afterLength), run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink });
                 }
             }
             else
@@ -1711,13 +1940,15 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         }
     }
 
-    private static void SplitFloatingAnchors(ParagraphBlock source, ParagraphBlock target, int splitOffset)
+    private void SplitFloatingAnchors(ParagraphBlock source, ParagraphBlock target, int splitOffset)
     {
         if (source.FloatingObjects.Count == 0)
         {
             return;
         }
 
+        var split = new TextPosition(0, splitOffset);
+        var map = new DocumentPositionMap(StoryId, split, split, new TextPosition(1, 0));
         for (var i = source.FloatingObjects.Count - 1; i >= 0; i--)
         {
             var floating = source.FloatingObjects[i];
@@ -1726,9 +1957,10 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
                 continue;
             }
 
-            if (anchorOffset >= splitOffset)
+            var mapped = map.Map(StoryId, new TextPosition(0, anchorOffset), AnchorAffinity.Right);
+            if (mapped.ParagraphIndex == 1)
             {
-                floating.Anchor.AnchorOffset = Math.Max(0, anchorOffset - splitOffset);
+                floating.Anchor.AnchorOffset = mapped.Offset;
                 source.FloatingObjects.RemoveAt(i);
                 target.FloatingObjects.Add(floating);
             }
@@ -1746,10 +1978,19 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         }
 
         ShiftFloatingAnchorsOnDelete(paragraph, start, end);
+        // 删除包含批注引用时移除整条批注线程，避免留下无锚点的孤立批注。
+        RemoveCommentsDeletedByRange(paragraph, start, end);
         if (paragraph.Inlines.Count == 0)
         {
+            // 批注引用清理后可能已无内联，按当前文本长度裁剪，避免越界删除。
             var text = paragraph.Text ?? string.Empty;
-            paragraph.Text = text.Remove(start, end - start);
+            var textStart = Math.Clamp(start, 0, text.Length);
+            var textEnd = Math.Clamp(end, 0, text.Length);
+            if (textEnd > textStart)
+            {
+                paragraph.Text = text.Remove(textStart, textEnd - textStart);
+            }
+
             return;
         }
 
@@ -1759,7 +2000,9 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         {
             var inlineLength = DocumentEditHelpers.GetInlineLength(inline);
             var inlineEnd = position + inlineLength;
-            if (inlineEnd <= start || position >= end)
+            if (inline is BookmarkStartInline or BookmarkEndInline
+                or CommentRangeStartInline or CommentRangeEndInline or CommentReferenceInline
+                || inlineEnd <= start || position >= end)
             {
                 newInlines.Add(inline);
             }
@@ -1770,13 +2013,13 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
                 var deleteEnd = Math.Clamp(end - position, 0, runLength);
                 if (deleteStart > 0)
                 {
-                    newInlines.Add(new RunInline(run.Text.SliceBuffer(0, deleteStart), run.Style) { StyleId = run.StyleId });
+                    newInlines.Add(new RunInline(run.Text.SliceBuffer(0, deleteStart), run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink });
                 }
 
                 var afterLength = runLength - deleteEnd;
                 if (afterLength > 0)
                 {
-                    newInlines.Add(new RunInline(run.Text.SliceBuffer(deleteEnd, afterLength), run.Style) { StyleId = run.StyleId });
+                    newInlines.Add(new RunInline(run.Text.SliceBuffer(deleteEnd, afterLength), run.Style) { StyleId = run.StyleId, Hyperlink = run.Hyperlink });
                 }
             }
 
@@ -1787,6 +2030,15 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         paragraph.Inlines.AddRange(newInlines);
         NormalizeInlines(paragraph);
         PruneOrphanNotes();
+    }
+
+    /// <summary>
+    /// 删除范围包含批注引用标记时移除对应批注线程及全部标记。
+    /// 仅覆盖范围起止标记时保留批注，由删除逻辑将其折叠为空锚点。
+    /// </summary>
+    private void RemoveCommentsDeletedByRange(ParagraphBlock paragraph, int startOffset, int endOffset)
+    {
+        DocumentEditHelpers.RemoveCommentThreadsAffectedByDeletion(Document, paragraph, startOffset, endOffset);
     }
 
     /// <summary>删除引用后清理无引用的脚注/尾注；修订模式下保留以便接受/拒绝。</summary>
@@ -1898,28 +2150,20 @@ public sealed class EditorController : IEditorMutableSession, IEditorTableSelect
         }
     }
 
-    private static void ShiftFloatingAnchorsOnDelete(ParagraphBlock paragraph, int start, int end)
+    private void ShiftFloatingAnchorsOnDelete(ParagraphBlock paragraph, int start, int end)
     {
         if (paragraph.FloatingObjects.Count == 0 || end <= start)
         {
             return;
         }
 
-        var delta = end - start;
+        var first = new TextPosition(0, start);
+        var map = new DocumentPositionMap(StoryId, first, new TextPosition(0, end), first);
         foreach (var floating in paragraph.FloatingObjects)
         {
-            if (floating.Anchor.AnchorOffset is not { } anchorOffset)
+            if (floating.Anchor.AnchorOffset is { } anchorOffset)
             {
-                continue;
-            }
-
-            if (anchorOffset >= end)
-            {
-                floating.Anchor.AnchorOffset = anchorOffset - delta;
-            }
-            else if (anchorOffset >= start)
-            {
-                floating.Anchor.AnchorOffset = start;
+                floating.Anchor.AnchorOffset = map.Map(StoryId, new TextPosition(0, anchorOffset), AnchorAffinity.Right).Offset;
             }
         }
     }

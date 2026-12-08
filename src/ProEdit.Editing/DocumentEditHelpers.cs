@@ -482,7 +482,57 @@ public static class DocumentEditHelpers
             || properties.Lock.Equals("sdtContentLocked", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static bool IsContentControlSdtLocked(ContentControlProperties properties)
+    /// <summary>
+    /// 判断删除范围是否与锁定内容的控件范围相交；零长度起止标记按内容跨度计算。
+    /// 嵌套控件逐层取最内层，任一层锁定即阻止编辑。
+    /// </summary>
+    public static bool RangeIntersectsLockedContentControl(
+        ParagraphBlock paragraph,
+        int startOffset,
+        int endOffset)
+    {
+        ArgumentNullException.ThrowIfNull(paragraph);
+        if (endOffset <= startOffset || paragraph.Inlines.Count == 0)
+        {
+            return false;
+        }
+
+        var stack = new List<ContentControlRangeState>();
+        var position = 0;
+        foreach (var inline in paragraph.Inlines)
+        {
+            if (inline is ContentControlStartInline start)
+            {
+                stack.Add(new ContentControlRangeState(start.Properties, position));
+            }
+
+            position += GetInlineLength(inline);
+
+            if (inline is not ContentControlEndInline)
+            {
+                continue;
+            }
+
+            if (stack.Count == 0)
+            {
+                continue;
+            }
+
+            var state = stack[^1];
+            stack.RemoveAt(stack.Count - 1);
+            if (IsContentControlContentLocked(state.Properties)
+                && startOffset < position
+                && endOffset > state.StartOffset)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>控件结构是否禁止删除：sdtLocked 与 sdtContentLocked。</summary>
+    public static bool IsContentControlDeleteLocked(ContentControlProperties properties)
     {
         if (string.IsNullOrWhiteSpace(properties.Lock))
         {
@@ -491,6 +541,289 @@ public static class DocumentEditHelpers
 
         return properties.Lock.Equals("sdtLocked", StringComparison.OrdinalIgnoreCase)
             || properties.Lock.Equals("sdtContentLocked", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 删除范围是否移除了锁定控件的起止标记。仅删除控件内容时标记保留，不触发；
+    /// 跨过标记边界导致控件结构不完整时阻止删除。
+    /// </summary>
+    public static bool RangeRemovesLockedContentControl(
+        ParagraphBlock paragraph,
+        int startOffset,
+        int endOffset)
+    {
+        ArgumentNullException.ThrowIfNull(paragraph);
+        if (endOffset <= startOffset || paragraph.Inlines.Count == 0)
+        {
+            return false;
+        }
+
+        var stack = new List<ContentControlRangeState>();
+        var position = 0;
+        foreach (var inline in paragraph.Inlines)
+        {
+            var markerOffset = position;
+            if (inline is ContentControlStartInline start)
+            {
+                if (IsContentControlDeleteLocked(start.Properties)
+                    && startOffset < markerOffset
+                    && endOffset > markerOffset)
+                {
+                    return true;
+                }
+
+                stack.Add(new ContentControlRangeState(start.Properties, markerOffset));
+            }
+
+            position += GetInlineLength(inline);
+
+            if (inline is not ContentControlEndInline)
+            {
+                continue;
+            }
+
+            if (stack.Count == 0)
+            {
+                continue;
+            }
+
+            var state = stack[^1];
+            stack.RemoveAt(stack.Count - 1);
+            if (IsContentControlDeleteLocked(state.Properties)
+                && startOffset < markerOffset
+                && endOffset > markerOffset)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static bool IsContentControlSdtLocked(ContentControlProperties properties)
+    {
+        if (string.IsNullOrWhiteSpace(properties.Lock))
+        {
+            return false;
+        }
+        return properties.Lock.Equals("sdtLocked", StringComparison.OrdinalIgnoreCase)
+            || properties.Lock.Equals("sdtContentLocked", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 删除范围包含批注引用标记时移除对应批注线程及全部标记。
+    /// 仅覆盖范围起止标记时保留批注，由调用方的删除逻辑折叠为空锚点。
+    /// </summary>
+    public static void RemoveCommentThreadsAffectedByDeletion(
+        Document document,
+        ParagraphBlock paragraph,
+        int startOffset,
+        int endOffset)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ArgumentNullException.ThrowIfNull(paragraph);
+        if (document.Comments.Count == 0 || endOffset <= startOffset)
+        {
+            return;
+        }
+
+        var removedThreads = new HashSet<int>();
+        var removedIds = new HashSet<int>();
+        var position = 0;
+        foreach (var inline in paragraph.Inlines)
+        {
+            var length = GetInlineLength(inline);
+            if (inline is CommentReferenceInline reference
+                && startOffset < position + length
+                && endOffset > position)
+            {
+                if (document.Comments.TryGetValue(reference.Id, out var comment))
+                {
+                    removedThreads.Add(CommentThreading.ResolveThreadId(comment, document.Comments));
+                }
+                else
+                {
+                    removedIds.Add(reference.Id);
+                }
+            }
+
+            position += length;
+        }
+
+        if (removedThreads.Count > 0)
+        {
+            foreach (var pair in document.Comments)
+            {
+                if (removedThreads.Contains(CommentThreading.ResolveThreadId(pair.Value, document.Comments)))
+                {
+                    removedIds.Add(pair.Key);
+                }
+            }
+
+            foreach (var id in removedIds)
+            {
+                document.Comments.Remove(id);
+            }
+        }
+
+        if (removedIds.Count == 0)
+        {
+            return;
+        }
+
+        // 批注标记可能跨段，需在正文范围内统一清除，避免未闭合范围残留。
+        for (var paragraphIndex = 0; paragraphIndex < document.ParagraphCount; paragraphIndex++)
+        {
+            var target = document.GetParagraph(paragraphIndex);
+            if (target.Inlines.Count == 0)
+            {
+                continue;
+            }
+
+            var changed = false;
+            for (var inlineIndex = target.Inlines.Count - 1; inlineIndex >= 0; inlineIndex--)
+            {
+                var inline = target.Inlines[inlineIndex];
+                var remove = inline switch
+                {
+                    CommentRangeStartInline start => removedIds.Contains(start.Id),
+                    CommentRangeEndInline end => removedIds.Contains(end.Id),
+                    CommentReferenceInline reference => removedIds.Contains(reference.Id),
+                    _ => false
+                };
+
+                if (remove)
+                {
+                    target.Inlines.RemoveAt(inlineIndex);
+                    changed = true;
+                }
+            }
+
+            if (changed && target.Inlines.Count > 0)
+            {
+                target.Text = BuildInlineText(target.Inlines);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 结构块被移除后，清理给定批注中已无任何正文标记的线程。
+    /// 仅处理调用方声明的受影响批注，避免误删页眉页脚等未扫描区域的批注。
+    /// </summary>
+    public static void RemoveOrphanCommentThreads(Document document, IReadOnlyCollection<int> candidateIds)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (document.Comments.Count == 0 || candidateIds.Count == 0)
+        {
+            return;
+        }
+
+        var markers = new HashSet<int>();
+        for (var paragraphIndex = 0; paragraphIndex < document.ParagraphCount; paragraphIndex++)
+        {
+            var paragraph = document.GetParagraph(paragraphIndex);
+            foreach (var inline in paragraph.Inlines)
+            {
+                switch (inline)
+                {
+                    case CommentRangeStartInline start:
+                        markers.Add(start.Id);
+                        break;
+                    case CommentRangeEndInline end:
+                        markers.Add(end.Id);
+                        break;
+                    case CommentReferenceInline reference:
+                        markers.Add(reference.Id);
+                        break;
+                }
+            }
+        }
+
+        var removedThreads = new HashSet<int>();
+        foreach (var id in candidateIds)
+        {
+            if (!document.Comments.TryGetValue(id, out var comment))
+            {
+                continue;
+            }
+
+            var threadId = CommentThreading.ResolveThreadId(comment, document.Comments);
+            if (!markers.Contains(threadId) && !markers.Contains(id))
+            {
+                removedThreads.Add(threadId);
+            }
+        }
+
+        if (removedThreads.Count == 0)
+        {
+            return;
+        }
+
+        var removeIds = new List<int>();
+        foreach (var pair in document.Comments)
+        {
+            if (removedThreads.Contains(CommentThreading.ResolveThreadId(pair.Value, document.Comments)))
+            {
+                removeIds.Add(pair.Key);
+            }
+        }
+
+        foreach (var id in removeIds)
+        {
+            document.Comments.Remove(id);
+        }
+    }
+
+    private static string BuildInlineText(IEnumerable<Inline> inlines)
+    {
+        var builder = new StringBuilder();
+        foreach (var inline in inlines)
+        {
+            switch (inline)
+            {
+                case RunInline run:
+                    builder.Append(run.Text.GetText());
+                    break;
+                case FootnoteReferenceInline footnote:
+                    builder.Append(footnote.Id.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case EndnoteReferenceInline endnote:
+                    builder.Append(endnote.Id.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case CommentReferenceInline comment:
+                    builder.Append(comment.Id.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case ImageInline:
+                case ShapeInline:
+                case ChartInline:
+                case EquationInline:
+                case PageNumberInline:
+                case TotalPagesInline:
+                    builder.Append(DocumentConstants.ObjectReplacementChar);
+                    break;
+                case MetadataStartInline:
+                case MetadataEndInline:
+                case FieldStartInline:
+                case FieldSeparatorInline:
+                case FieldEndInline:
+                case BookmarkStartInline:
+                case BookmarkEndInline:
+                case CommentRangeStartInline:
+                case CommentRangeEndInline:
+                case ContentControlStartInline:
+                case ContentControlEndInline:
+                case RevisionStartInline:
+                case RevisionEndInline:
+                case RevisionRangeStartInline:
+                case RevisionRangeEndInline:
+                    break;
+                default:
+                    builder.Append(DocumentConstants.ObjectReplacementChar);
+                    break;
+            }
+        }
+
+        return builder.ToString();
     }
 
     private sealed class ContentControlRangeState

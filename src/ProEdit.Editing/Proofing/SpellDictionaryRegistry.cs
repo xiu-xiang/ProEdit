@@ -1,12 +1,20 @@
+using System.Linq;
+
 namespace ProEdit.Editing;
 
 public sealed class SpellDictionaryRegistry : ISpellDictionaryRegistry
 {
     private readonly Dictionary<string, SpellDictionary> _dictionaries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly IUserDictionaryStore? _store;
+
+    public SpellDictionaryRegistry(IUserDictionaryStore? store = null)
+    {
+        _store = store;
+    }
 
     public static SpellDictionaryRegistry CreateDefault()
     {
-        var registry = new SpellDictionaryRegistry();
+        var registry = new SpellDictionaryRegistry(new UserDictionaryStore());
         if (TryLoadEmbeddedDictionary("en-US", out var dictionary))
         {
             registry.Register("en-US", dictionary);
@@ -14,6 +22,8 @@ public sealed class SpellDictionaryRegistry : ISpellDictionaryRegistry
 
         return registry;
     }
+
+    public IReadOnlyList<string> RegisteredLanguages => _dictionaries.Keys.ToArray();
 
     public bool TryGetDictionary(string language, out SpellDictionary dictionary)
     {
@@ -35,6 +45,16 @@ public sealed class SpellDictionaryRegistry : ISpellDictionaryRegistry
         }
 
         _dictionaries[language.Trim()] = dictionary;
+        // 恢复上次保存的用户词与忽略词，保证重启后校对结果一致。
+        foreach (var word in _store?.Load(language.Trim()) ?? Array.Empty<string>())
+        {
+            dictionary.AddUserWord(word);
+        }
+
+        foreach (var word in _store?.LoadIgnored(language.Trim()) ?? Array.Empty<string>())
+        {
+            dictionary.IgnoreWord(word);
+        }
     }
 
     public bool AddUserWord(string language, string word)
@@ -45,6 +65,7 @@ public sealed class SpellDictionaryRegistry : ISpellDictionaryRegistry
         }
 
         dictionary.AddUserWord(word);
+        PersistUserWords(language, dictionary);
         return true;
     }
 
@@ -56,7 +77,18 @@ public sealed class SpellDictionaryRegistry : ISpellDictionaryRegistry
         }
 
         dictionary.IgnoreWord(word);
+        _store?.SaveIgnored(language, dictionary.IgnoredWords);
         return true;
+    }
+
+    private void PersistUserWords(string language, SpellDictionary dictionary)
+    {
+        if (_store is null)
+        {
+            return;
+        }
+
+        _store.Save(language, dictionary.UserWords);
     }
 
     private static bool TryLoadEmbeddedDictionary(string language, out SpellDictionary dictionary)

@@ -184,10 +184,10 @@ public sealed class WordDocumentMenuViewModel
     {
         var router = _routerProvider();
         var context = _contextProvider();
-        // 无查询参数的查找与替换先打开面板，有参数时仍交给编辑器。
-        if (_hostCommandExecutor is not null && IsFindDialogCommand(commandId) && payload is null)
+        // 无参数时由宿主收集输入，有参数时由编辑器验证并执行。
+        if (_hostCommandExecutor is not null && IsDialogCommand(commandId) && payload is null)
         {
-            if (context?.IsFindAvailable == true)
+            if (CanOpenDialog(commandId, context))
             {
                 await _hostCommandExecutor(commandId, null);
             }
@@ -213,9 +213,17 @@ public sealed class WordDocumentMenuViewModel
         return commandId.StartsWith("file.", StringComparison.Ordinal);
     }
 
-    private static bool IsFindDialogCommand(string commandId)
+    private static bool IsDialogCommand(string commandId)
     {
-        return commandId is EditorHomeCommandIds.Editing.Find or EditorHomeCommandIds.Editing.Replace;
+        return commandId is EditorHomeCommandIds.Editing.Find or EditorHomeCommandIds.Editing.Replace
+            or EditorInsertCommandIds.Links.Hyperlink or EditorInsertCommandIds.Links.Bookmark;
+    }
+
+    private static bool CanOpenDialog(string commandId, RibbonContextSnapshot? context)
+    {
+        return commandId is EditorInsertCommandIds.Links.Hyperlink or EditorInsertCommandIds.Links.Bookmark
+            ? context.HasValue
+            : context?.IsFindAvailable == true;
     }
 
     private void RefreshItem(
@@ -243,9 +251,9 @@ public sealed class WordDocumentMenuViewModel
         var enabled = item.AlwaysEnabled
             ? _hostCommandExecutor is not null
             : router is not null && router.CanExecute(item.CommandId, item.CommandParameter, context);
-        if (_hostCommandExecutor is not null && IsFindDialogCommand(item.CommandId) && item.CommandParameter is null)
+        if (_hostCommandExecutor is not null && IsDialogCommand(item.CommandId) && item.CommandParameter is null)
         {
-            enabled = context?.IsFindAvailable == true;
+            enabled = CanOpenDialog(item.CommandId, context);
         }
         var reason = enabled
             ? null

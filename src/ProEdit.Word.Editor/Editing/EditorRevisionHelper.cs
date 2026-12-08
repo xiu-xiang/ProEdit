@@ -13,9 +13,7 @@ internal static class EditorRevisionHelper
             return null;
         }
 
-        var author = string.IsNullOrWhiteSpace(document.RevisionAuthorOverride)
-            ? Environment.UserName
-            : document.RevisionAuthorOverride;
+        var author = ResolveAuthor(document);
 
         var info = new RevisionInfo
         {
@@ -26,6 +24,15 @@ internal static class EditorRevisionHelper
         };
 
         return document.Revisions.AddOrUpdate(info);
+    }
+
+    /// <summary>解析当前编辑作者，用于连续输入合并与修订创建。</summary>
+    public static string ResolveAuthor(Document document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        return string.IsNullOrWhiteSpace(document.RevisionAuthorOverride)
+            ? Environment.UserName
+            : document.RevisionAuthorOverride;
     }
 
     private static int GetNextRevisionId(DocumentRevisions revisions)

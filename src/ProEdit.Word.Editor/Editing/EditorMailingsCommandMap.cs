@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Primitives;
+using ProEdit.Word.Editor.MailMerge;
 
 namespace ProEdit.Word.Editor.Editing;
 
@@ -23,6 +24,9 @@ public sealed class EditorMailingsCommandMap
     private bool _previewResults;
     private int _previewRecordIndex;
     private string? _mergeType;
+
+    /// <summary>最近一次通过命令执行的批量合并结果，供宿主读取文件清单与失败项。</summary>
+    public MailMergeBatchResult? LastBatchResult { get; private set; }
 
     private enum MailMergeFieldKind
     {
@@ -292,6 +296,24 @@ public sealed class EditorMailingsCommandMap
 
     private void FinishAndMerge(object? payload)
     {
+        if (payload is MailMergeBatchRequest request)
+        {
+            LastBatchResult = new MailMergeBatchExporter().Export(
+                _session.Document,
+                request.Source,
+                request.Options,
+                request.Output);
+            var summary = string.Format(
+                CultureInfo.InvariantCulture,
+                "Finish and Merge: {0} files, {1} failures",
+                LastBatchResult.WrittenFiles.Count,
+                LastBatchResult.Failures.Count);
+            _session.InsertParagraphBreak();
+            _session.InsertText(summary.AsSpan());
+            _session.RefreshLayout();
+            return;
+        }
+
         var mode = payload as string;
         if (string.Equals(mode, "PrintDocuments", StringComparison.OrdinalIgnoreCase))
         {

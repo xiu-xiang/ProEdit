@@ -55,6 +55,27 @@ public partial class NotesPaneWindow : Window
         SetDocumentView(view);
     }
 
+    /// <summary>当前面板中选中的注释，未选择时为 null。</summary>
+    public NoteEntry? CurrentNote => _currentNote;
+
+    /// <summary>按注释类型和编号在面板中选中对应注释；编号不存在时不改变选择。</summary>
+    public void SelectNote(NoteKind kind, int id)
+    {
+        var entries = kind == NoteKind.Footnote ? _footnotes : _endnotes;
+        var list = kind == NoteKind.Footnote ? _footnotesList : _endnotesList;
+        for (var index = 0; index < entries.Count; index++)
+        {
+            if (entries[index].Id != id)
+            {
+                continue;
+            }
+
+            list.SelectedIndex = index;
+            SelectNote(entries[index]);
+            return;
+        }
+    }
+
     public void SetDocumentView(DocumentView view)
     {
         ArgumentNullException.ThrowIfNull(view);

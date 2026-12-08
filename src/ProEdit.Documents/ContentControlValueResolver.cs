@@ -35,14 +35,18 @@ public static class ContentControlValueResolver
         return "Content Control";
     }
 
-    public static string? ResolveContentControlValue(ContentControlProperties properties, Document document)
+    public static string? ResolveContentControlValue(
+        ContentControlProperties properties,
+        Document document,
+        CultureInfo? culture = null)
     {
         ArgumentNullException.ThrowIfNull(properties);
         ArgumentNullException.ThrowIfNull(document);
+        culture ??= ResolveDocumentCulture(document);
 
         if (TryResolveContentControlBinding(properties.DataBinding, document, out var bindingValue))
         {
-            if (TryResolveStructuredContentControlValueFromBinding(properties, bindingValue, out var structuredValue))
+            if (TryResolveStructuredContentControlValueFromBinding(properties, bindingValue, culture, out var structuredValue))
             {
                 return structuredValue;
             }
@@ -50,12 +54,33 @@ public static class ContentControlValueResolver
             return bindingValue;
         }
 
-        if (TryResolveStructuredContentControlValue(properties, out var structured))
+        if (TryResolveStructuredContentControlValue(properties, culture, out var structured))
         {
             return structured;
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// 解析文档语言对应的区域设置；无有效语言时回退当前区域。
+    /// </summary>
+    public static CultureInfo ResolveDocumentCulture(Document document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        var language = document.DefaultTextStyle.Language;
+        if (!string.IsNullOrWhiteSpace(language))
+        {
+            try
+            {
+                return CultureInfo.GetCultureInfo(language);
+            }
+            catch (CultureNotFoundException)
+            {
+            }
+        }
+
+        return CultureInfo.CurrentCulture;
     }
 
     public static bool TryResolveContentControlBinding(ContentControlDataBinding? binding, Document document, out string value)
@@ -187,6 +212,7 @@ public static class ContentControlValueResolver
     private static bool TryResolveStructuredContentControlValueFromBinding(
         ContentControlProperties properties,
         string bindingValue,
+        CultureInfo culture,
         out string value)
     {
         value = string.Empty;
@@ -212,7 +238,6 @@ public static class ContentControlValueResolver
                     break;
                 }
 
-                var culture = CultureInfo.CurrentCulture;
                 if (!string.IsNullOrWhiteSpace(properties.DateFormat))
                 {
                     try
@@ -248,7 +273,10 @@ public static class ContentControlValueResolver
         return false;
     }
 
-    private static bool TryResolveStructuredContentControlValue(ContentControlProperties properties, out string value)
+    private static bool TryResolveStructuredContentControlValue(
+        ContentControlProperties properties,
+        CultureInfo culture,
+        out string value)
     {
         value = string.Empty;
         switch (properties.DataType)
@@ -273,7 +301,6 @@ public static class ContentControlValueResolver
                     break;
                 }
 
-                var culture = CultureInfo.CurrentCulture;
                 if (!string.IsNullOrWhiteSpace(properties.DateFormat))
                 {
                     try

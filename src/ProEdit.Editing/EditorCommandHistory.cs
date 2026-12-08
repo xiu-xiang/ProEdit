@@ -1,4 +1,4 @@
-﻿﻿﻿using ProEdit.Documents;
+﻿﻿﻿﻿﻿using ProEdit.Documents;
 using ProEdit.Primitives;
 
 namespace ProEdit.Editing;
@@ -200,6 +200,12 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
     {
         DocumentClone.Copy(snapshot.Document, _session.Document);
         _session.RefreshLayout();
+        // 文档整体替换后原位置不能线性换算，锚点需按稳定身份重新定位。
+        if (_session is IEditorPositionMapPublisher publisher)
+        {
+            publisher.InvalidatePositions();
+        }
+
         // 文档克隆后重新定位单元格，避免撤销丢失列选区而误改相邻列。
         if (snapshot.TableBookmark is { } bookmark && bookmark.Restore(_session)) return;
         if (snapshot.HasTableCellSelection) _session.RestoreTableSelection(snapshot.Selection);

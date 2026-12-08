@@ -8,7 +8,25 @@ public enum RevisionKind
     Insert,
     Delete,
     MoveFrom,
-    MoveTo
+    MoveTo,
+    FormatChange
+}
+
+public sealed class RevisionFormatSnapshot
+{
+    public int StartOffset { get; set; }
+    public int Length { get; set; }
+    public TextStyleProperties? Style { get; set; }
+
+    public RevisionFormatSnapshot Clone()
+    {
+        return new RevisionFormatSnapshot
+        {
+            StartOffset = StartOffset,
+            Length = Length,
+            Style = Style?.Clone()
+        };
+    }
 }
 
 public sealed class RevisionInfo
@@ -18,10 +36,12 @@ public sealed class RevisionInfo
     public string? Author { get; set; }
     public DateTimeOffset? Date { get; set; }
     public string? Name { get; set; }
+    /// <summary>格式修订被拒绝时用于恢复的原字符格式，按段内偏移记录。</summary>
+    public List<RevisionFormatSnapshot> FormatSnapshots { get; } = new();
 
     public RevisionInfo Clone()
     {
-        return new RevisionInfo
+        var clone = new RevisionInfo
         {
             Id = Id,
             Kind = Kind,
@@ -29,6 +49,13 @@ public sealed class RevisionInfo
             Date = Date,
             Name = Name
         };
+
+        foreach (var snapshot in FormatSnapshots)
+        {
+            clone.FormatSnapshots.Add(snapshot.Clone());
+        }
+
+        return clone;
     }
 }
 

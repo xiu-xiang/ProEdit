@@ -506,6 +506,8 @@ public partial class WordEditorControl : UserControl
             new Dictionary<string, Func<Task>>
             {
                 [EditorHomeCommandIds.Editing.Find] = () => ShowFindReplaceDialogAsync(false),
+                [EditorInsertCommandIds.Links.Hyperlink] = OpenHyperlinkDialogAsync,
+                [EditorInsertCommandIds.Links.Bookmark] = OpenBookmarkDialogAsync,
                 [EditorHomeCommandIds.Editing.Replace] = () => ShowFindReplaceDialogAsync(true),
                 [WordDocumentMenuViewModel.HostCommands.New] = NewDocumentAsync,
                 [WordDocumentMenuViewModel.HostCommands.Open] = OpenDocumentAsync,
@@ -596,6 +598,7 @@ public partial class WordEditorControl : UserControl
                 SyncDocumentDirtyTitle();
             };
             _editorView.ZoomChanged += (_, _) => UpdateZoomUi();
+            _editorView.NoteReferenceInvoked += OnNoteReferenceInvoked;
             UpdateZoomUi();
             UpdateStatusBar();
             RefreshNavigationPaneItems(force: true);
@@ -1009,6 +1012,39 @@ public partial class WordEditorControl : UserControl
         }
 
         window.Show();
+    }
+
+    private void OnNoteReferenceInvoked(object? sender, NoteReferenceHit hit)
+    {
+        var kind = hit.IsFootnote ? NoteKind.Footnote : NoteKind.Endnote;
+        _ = ShowNotesPaneAsync(kind, hit.Id);
+    }
+
+    private Task ShowNotesPaneAsync(NoteKind? kind = null, int? id = null)
+    {
+        if (_editorView is null || _isLoading)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (_notesPaneWindow is null)
+        {
+            _notesPaneWindow = new NotesPaneWindow(_editorView);
+            _notesPaneWindow.Closed += (_, _) => _notesPaneWindow = null;
+        }
+        else
+        {
+            _notesPaneWindow.SetDocumentView(_editorView);
+        }
+
+        ShowOwnedWindow(_notesPaneWindow);
+        _notesPaneWindow.Activate();
+        if (kind is { } noteKind && id is { } noteId)
+        {
+            _notesPaneWindow.SelectNote(noteKind, noteId);
+        }
+
+        return Task.CompletedTask;
     }
 
     private async Task ShowPrintDialogAsync()
@@ -2421,39 +2457,6 @@ public partial class WordEditorControl : UserControl
             await ExecuteEditorCommandAsync(EditorInsertCommandIds.Tables.InsertTable, request);
         }
 
-        async Task OpenHyperlinkDialogAsync()
-        {
-            if (!canInteract())
-            {
-                return;
-            }
-
-            string? displayText = null;
-            string? address = null;
-            if (_editorView is not null && _editorView.TryGetService<ISelectionTextService>(out var selectionTextService))
-            {
-                if (selectionTextService.TryGetSelectionText(out var selectionText, 200))
-                {
-                    var normalized = NormalizeSelectionText(selectionText);
-                    if (!string.IsNullOrWhiteSpace(normalized))
-                    {
-                        displayText = normalized;
-                        if (IsLikelyHyperlinkAddress(normalized))
-                        {
-                            address = normalized;
-                        }
-                    }
-                }
-            }
-
-            var dialog = new HyperlinkDialog(displayText, address);
-            var result = await ShowDialogAsync<EditorHyperlinkInsertRequest?>(dialog);
-            if (result.HasValue)
-            {
-                await ExecuteEditorCommandAsync(EditorInsertCommandIds.Links.Hyperlink, result.Value);
-            }
-        }
-
         void BeginHeaderFooterEdit(bool editHeader)
         {
             if (!canInteract() || _editorView is null)
@@ -2508,24 +2511,7 @@ public partial class WordEditorControl : UserControl
 
         Task OpenNotesPaneAsync()
         {
-            if (!canInteract() || _editorView is null)
-            {
-                return Task.CompletedTask;
-            }
-
-            if (_notesPaneWindow is null)
-            {
-                _notesPaneWindow = new NotesPaneWindow(_editorView);
-                _notesPaneWindow.Closed += (_, _) => _notesPaneWindow = null;
-            }
-            else
-            {
-                _notesPaneWindow.SetDocumentView(_editorView);
-            }
-
-            ShowOwnedWindow(_notesPaneWindow);
-            _notesPaneWindow.Activate();
-            return Task.CompletedTask;
+            return canInteract() ? ShowNotesPaneAsync() : Task.CompletedTask;
         }
 
         async ValueTask ToggleHtmlSourceAsync(bool isChecked)
@@ -5351,7 +5337,7 @@ public partial class WordEditorControl : UserControl
         var bookmarkButton = new RibbonButton(
             "insert-bookmark",
             "Bookmark",
-            CreateEditorCommand(EditorInsertCommandIds.Links.Bookmark),
+            CreateAsyncCommand(OpenBookmarkDialogAsync, canInteract),
             keyTip: "BM",
             iconKey: "RibbonIcon.Bookmark",
             size: RibbonControlSize.Medium);
@@ -9914,7 +9900,8 @@ public partial class WordEditorControl : UserControl
         var selectedRevision = _reviewChangesList?.SelectedItem as ReviewRevisionItem;
 
         var commentAnchors = ReviewingHelpers.BuildCommentAnchors(document);
-        var commentItems = BuildReviewCommentItems(document, commentAnchors);
+        var commentRanges = ReviewingHelpers.BuildCommentRanges(document);
+        var commentItems = BuildReviewCommentItems(document, commentAnchors, commentRanges);
 
         _suppressReviewSelection = true;
         _reviewCommentItems.Clear();
@@ -10106,7 +10093,8 @@ public partial class WordEditorControl : UserControl
 
     private List<ReviewCommentItem> BuildReviewCommentItems(
         Document document,
-        IReadOnlyDictionary<int, TextPosition> anchors)
+        IReadOnlyDictionary<int, TextPosition> anchors,
+        IReadOnlyDictionary<int, TextRange> ranges)
     {
         if (document.Comments.Count == 0)
         {
@@ -10133,7 +10121,8 @@ public partial class WordEditorControl : UserControl
             var anchor = anchors.TryGetValue(root.Id, out var anchorPosition)
                 ? anchorPosition
                 : new TextPosition(int.MaxValue, 0);
-            threadItems.Add(new ReviewCommentThread(pair.Key, root, anchor, pair.Value));
+            var range = ranges.TryGetValue(root.Id, out var commentRange) ? commentRange : (TextRange?)null;
+            threadItems.Add(new ReviewCommentThread(pair.Key, root, anchor, range, pair.Value));
         }
 
         threadItems.Sort(CompareReviewCommentThreads);
@@ -10152,6 +10141,7 @@ public partial class WordEditorControl : UserControl
                 rootPreview,
                 rootText,
                 thread.Anchor,
+                thread.Range,
                 root.IsResolved,
                 new Thickness(0)));
 
@@ -10185,6 +10175,7 @@ public partial class WordEditorControl : UserControl
                     replyPreview,
                     replyText,
                     thread.Anchor,
+                    thread.Range,
                     root.IsResolved,
                     indent));
             }
@@ -10561,7 +10552,16 @@ public partial class WordEditorControl : UserControl
 
         if (_reviewCommentsList?.SelectedItem is ReviewCommentItem item)
         {
-            _editorView?.GoToPosition(item.Anchor, ensureVisible: true);
+            // 面板选择时突出批注范围；空锚点则仅移动光标。
+            if (item.Range is { IsEmpty: false } range)
+            {
+                _editorView?.SelectRange(range, ensureVisible: true);
+            }
+            else
+            {
+                _editorView?.GoToPosition(item.Anchor, ensureVisible: true);
+            }
+
             UpdateReviewCommentEditor(item, force: true);
             UpdateReviewPaneButtonState();
             return;
@@ -10783,6 +10783,63 @@ public partial class WordEditorControl : UserControl
         }
 
         _ribbon?.RefreshState();
+    }
+
+    private async Task OpenBookmarkDialogAsync()
+    {
+        if (!CanInteract() || _editorView is null
+            || !_editorView.TryGetService<IEditorCommandRouter>(out var router)
+            || !router.CanExecute(EditorInsertCommandIds.Links.Bookmark))
+        {
+            return;
+        }
+
+        // 使用正式命令校验书签名称，界面只负责收集输入。
+        var name = await ShowDialogAsync<string?>(new TextInputDialog("插入书签", "书签名称", null));
+        if (name is null)
+        {
+            return;
+        }
+
+        var request = new EditorBookmarkInsertRequest(name);
+        if (!await router.ExecuteAsync(EditorInsertCommandIds.Links.Bookmark, request))
+        {
+            await ShowDialogAsync(new MessageDialog(
+                "无法插入书签", "名称须唯一，以字母或下划线开头，最多 40 个字符。可使用字母、数字和下划线。"));
+        }
+    }
+
+    private async Task OpenHyperlinkDialogAsync()
+    {
+        if (!CanInteract())
+        {
+            return;
+        }
+
+        string? displayText = null;
+        string? address = null;
+        if (_editorView is not null && _editorView.TryGetService<ISelectionTextService>(out var selectionTextService))
+        {
+            if (selectionTextService.TryGetSelectionText(out var selectionText, 200))
+            {
+                var normalized = NormalizeSelectionText(selectionText);
+                if (!string.IsNullOrWhiteSpace(normalized))
+                {
+                    displayText = normalized;
+                    if (IsLikelyHyperlinkAddress(normalized))
+                    {
+                        address = normalized;
+                    }
+                }
+            }
+        }
+
+        var dialog = new HyperlinkDialog(displayText, address);
+        var result = await ShowDialogAsync<EditorHyperlinkInsertRequest?>(dialog);
+        if (result.HasValue)
+        {
+            await ExecuteEditorCommandFromPaneAsync(EditorInsertCommandIds.Links.Hyperlink, result.Value);
+        }
     }
 
     private Task ShowFindReplaceDialogAsync(bool replaceMode)
@@ -11257,6 +11314,7 @@ public partial class WordEditorControl : UserControl
         public string Preview { get; }
         public string FullText { get; }
         public TextPosition Anchor { get; }
+        public TextRange? Range { get; }
         public bool IsResolved { get; }
         public Thickness Indent { get; }
 
@@ -11267,6 +11325,7 @@ public partial class WordEditorControl : UserControl
             string preview,
             string fullText,
             TextPosition anchor,
+            TextRange? range,
             bool isResolved,
             Thickness indent)
         {
@@ -11276,6 +11335,7 @@ public partial class WordEditorControl : UserControl
             Preview = preview;
             FullText = fullText;
             Anchor = anchor;
+            Range = range;
             IsResolved = isResolved;
             Indent = indent;
         }
@@ -11286,17 +11346,20 @@ public partial class WordEditorControl : UserControl
         public int ThreadId { get; }
         public CommentDefinition Root { get; }
         public TextPosition Anchor { get; }
+        public TextRange? Range { get; }
         public IReadOnlyList<CommentDefinition> Comments { get; }
 
         public ReviewCommentThread(
             int threadId,
             CommentDefinition root,
             TextPosition anchor,
+            TextRange? range,
             IReadOnlyList<CommentDefinition> comments)
         {
             ThreadId = threadId;
             Root = root;
             Anchor = anchor;
+            Range = range;
             Comments = comments;
         }
     }

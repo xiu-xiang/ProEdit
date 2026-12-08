@@ -631,36 +631,62 @@ public sealed class EditorReviewCommandMap
 
     private void ApplyAllRevisions(bool accept)
     {
-        var inlineSpans = CollectInlineRevisionSpans();
-        var blockSpans = CollectBlockRevisionSpans();
-        if (inlineSpans.Count == 0 && blockSpans.Count == 0)
+        // 每次只处理一个修订并重新收集跨度，确保嵌套/重叠修订在删除后偏移仍有效。
+        while (true)
         {
-            return;
-        }
-
-        inlineSpans.Sort((left, right) =>
-        {
-            var paragraphCompare = right.ParagraphIndex.CompareTo(left.ParagraphIndex);
-            if (paragraphCompare != 0)
+            var inlineSpans = CollectInlineRevisionSpans();
+            if (inlineSpans.Count > 0)
             {
-                return paragraphCompare;
+                ApplyInlineRevision(SelectRightmostInlineSpan(inlineSpans), accept);
+                continue;
             }
 
-            return right.StartOffset.CompareTo(left.StartOffset);
-        });
+            var blockSpans = CollectBlockRevisionSpans();
+            if (blockSpans.Count == 0)
+            {
+                break;
+            }
 
-        foreach (var span in inlineSpans)
-        {
-            ApplyInlineRevision(span, accept);
-        }
-
-        blockSpans.Sort((left, right) => right.StartBlockIndex.CompareTo(left.StartBlockIndex));
-        foreach (var span in blockSpans)
-        {
-            ApplyBlockRevision(span, accept);
+            ApplyBlockRevision(SelectRightmostBlockSpan(blockSpans), accept);
         }
 
         _session.RefreshLayout();
+    }
+
+    private static InlineRevisionSpan SelectRightmostInlineSpan(List<InlineRevisionSpan> spans)
+    {
+        var selected = spans[0];
+        for (var i = 1; i < spans.Count; i++)
+        {
+            var candidate = spans[i];
+            if (candidate.ParagraphIndex > selected.ParagraphIndex
+                || (candidate.ParagraphIndex == selected.ParagraphIndex && candidate.StartOffset > selected.StartOffset)
+                || (candidate.ParagraphIndex == selected.ParagraphIndex
+                    && candidate.StartOffset == selected.StartOffset
+                    && candidate.EndOffset < selected.EndOffset))
+            {
+                selected = candidate;
+            }
+        }
+
+        return selected;
+    }
+
+    private static BlockRevisionSpan SelectRightmostBlockSpan(List<BlockRevisionSpan> spans)
+    {
+        var selected = spans[0];
+        for (var i = 1; i < spans.Count; i++)
+        {
+            var candidate = spans[i];
+            if (candidate.StartBlockIndex > selected.StartBlockIndex
+                || (candidate.StartBlockIndex == selected.StartBlockIndex
+                    && candidate.EndBlockIndex < selected.EndBlockIndex))
+            {
+                selected = candidate;
+            }
+        }
+
+        return selected;
     }
 
     private void NavigateRevision(int direction)
@@ -905,24 +931,54 @@ public sealed class EditorReviewCommandMap
         span = default;
         var caret = _session.Caret;
         var inlineSpans = CollectInlineRevisionSpans();
+        InlineRevisionSpan? bestInline = null;
+        var bestLength = int.MaxValue;
         foreach (var candidate in inlineSpans)
         {
-            if (candidate.ParagraphIndex == caret.ParagraphIndex
-                && caret.Offset >= candidate.StartOffset
-                && caret.Offset <= candidate.EndOffset)
+            if (candidate.ParagraphIndex != caret.ParagraphIndex
+                || caret.Offset < candidate.StartOffset
+                || caret.Offset > candidate.EndOffset)
             {
-                span = RevisionSpan.FromInline(candidate);
-                return true;
+                continue;
+            }
+
+            // 嵌套修订取最内层，避免接受/拒绝外层时误删内层内容。
+            var length = candidate.EndOffset - candidate.StartOffset;
+            if (length < bestLength)
+            {
+                bestLength = length;
+                bestInline = candidate;
             }
         }
 
+        if (bestInline.HasValue)
+        {
+            span = RevisionSpan.FromInline(bestInline.Value);
+            return true;
+        }
+
+        BlockRevisionSpan? bestBlock = null;
+        var bestParagraphSpan = int.MaxValue;
         foreach (var candidate in CollectBlockRevisionSpans())
         {
-            if (caret.ParagraphIndex >= candidate.StartParagraphIndex && caret.ParagraphIndex <= candidate.EndParagraphIndex)
+            if (caret.ParagraphIndex < candidate.StartParagraphIndex
+                || caret.ParagraphIndex > candidate.EndParagraphIndex)
             {
-                span = RevisionSpan.FromBlock(candidate);
-                return true;
+                continue;
             }
+
+            var paragraphSpan = candidate.EndParagraphIndex - candidate.StartParagraphIndex;
+            if (paragraphSpan < bestParagraphSpan)
+            {
+                bestParagraphSpan = paragraphSpan;
+                bestBlock = candidate;
+            }
+        }
+
+        if (bestBlock.HasValue)
+        {
+            span = RevisionSpan.FromBlock(bestBlock.Value);
+            return true;
         }
 
         var anchors = BuildRevisionAnchors();
@@ -968,6 +1024,18 @@ public sealed class EditorReviewCommandMap
         }
 
         var paragraph = _session.Document.GetParagraph(span.ParagraphIndex);
+        if (span.Kind == RevisionKind.FormatChange)
+        {
+            // 格式修订接受时保留当前格式；拒绝时恢复记录的原格式。
+            if (!accept)
+            {
+                RestoreFormatSnapshots(paragraph, span);
+            }
+
+            RemoveInlineRevisionMarkers(paragraph, span.Kind, span.RevisionId);
+            return;
+        }
+
         var removeContent = ShouldRemoveContent(span.Kind, accept);
         if (removeContent)
         {
@@ -977,10 +1045,62 @@ public sealed class EditorReviewCommandMap
         RemoveInlineRevisionMarkers(paragraph, span.Kind, span.RevisionId);
     }
 
+    private void RestoreFormatSnapshots(ParagraphBlock paragraph, InlineRevisionSpan span)
+    {
+        var revision = FindRevision(span.Kind, span.RevisionId);
+        if (revision is null || revision.FormatSnapshots.Count == 0)
+        {
+            return;
+        }
+
+        var position = 0;
+        foreach (var inline in paragraph.Inlines)
+        {
+            var length = DocumentEditHelpers.GetInlineLength(inline);
+            var inlineStart = position;
+            var inlineEnd = position + length;
+            position = inlineEnd;
+            if (inline is not RunInline run)
+            {
+                continue;
+            }
+
+            foreach (var snapshot in revision.FormatSnapshots)
+            {
+                var snapshotEnd = snapshot.StartOffset + snapshot.Length;
+                if (inlineEnd <= snapshot.StartOffset || inlineStart >= snapshotEnd)
+                {
+                    continue;
+                }
+
+                run.Style = snapshot.Style?.Clone();
+                break;
+            }
+        }
+    }
+
+    private RevisionInfo? FindRevision(RevisionKind kind, int? id)
+    {
+        foreach (var revision in _session.Document.Revisions.Timeline)
+        {
+            if (revision.Kind == kind && revision.Id == id)
+            {
+                return revision;
+            }
+        }
+
+        return null;
+    }
+
     private void ApplyBlockRevision(BlockRevisionSpan span, bool accept)
     {
         var removeBlocks = ShouldRemoveContent(span.Kind, accept);
         var blocks = _session.Document.Blocks;
+        var affectedCommentIds = new HashSet<int>();
+        for (var i = span.StartBlockIndex; i <= span.EndBlockIndex && i < blocks.Count; i++)
+        {
+            CollectCommentMarkerIds(blocks[i], affectedCommentIds);
+        }
 
         for (var i = span.EndBlockIndex; i >= span.StartBlockIndex; i--)
         {
@@ -996,10 +1116,63 @@ public sealed class EditorReviewCommandMap
                 blocks.RemoveAt(i);
             }
         }
+
+        if (removeBlocks)
+        {
+            // 被删除块中的批注随内容消失，清理已无正文标记的线程。
+            DocumentEditHelpers.RemoveOrphanCommentThreads(_session.Document, affectedCommentIds);
+        }
+    }
+
+    private static void CollectCommentMarkerIds(Block block, HashSet<int> ids)
+    {
+        switch (block)
+        {
+            case ParagraphBlock paragraph:
+                CollectCommentMarkerIds(paragraph.Inlines, ids);
+                break;
+            case TableBlock table:
+                foreach (var row in table.Rows)
+                {
+                    foreach (var cell in row.Cells)
+                    {
+                        foreach (var paragraph in cell.Paragraphs)
+                        {
+                            CollectCommentMarkerIds(paragraph.Inlines, ids);
+                        }
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static void CollectCommentMarkerIds(IReadOnlyList<Inline> inlines, HashSet<int> ids)
+    {
+        foreach (var inline in inlines)
+        {
+            switch (inline)
+            {
+                case CommentRangeStartInline start:
+                    ids.Add(start.Id);
+                    break;
+                case CommentRangeEndInline end:
+                    ids.Add(end.Id);
+                    break;
+                case CommentReferenceInline reference:
+                    ids.Add(reference.Id);
+                    break;
+            }
+        }
     }
 
     private static bool ShouldRemoveContent(RevisionKind kind, bool accept)
     {
+        if (kind == RevisionKind.FormatChange)
+        {
+            return false;
+        }
+
         var isInsert = kind is RevisionKind.Insert or RevisionKind.MoveTo;
         if (accept)
         {
@@ -1063,10 +1236,24 @@ public sealed class EditorReviewCommandMap
             return;
         }
 
+        // 接受删除修订时，命中的批注引用随内容一起移除，避免孤立批注。
+        DocumentEditHelpers.RemoveCommentThreadsAffectedByDeletion(
+            _session.Document,
+            paragraph,
+            start,
+            end);
+
         if (paragraph.Inlines.Count == 0)
         {
+            // 清理批注引用后可能已无内联，按当前文本长度裁剪。
             var text = paragraph.Text ?? string.Empty;
-            paragraph.Text = text.Remove(start, end - start);
+            var textStart = Math.Clamp(start, 0, text.Length);
+            var textEnd = Math.Clamp(end, 0, text.Length);
+            if (textEnd > textStart)
+            {
+                paragraph.Text = text.Remove(textStart, textEnd - textStart);
+            }
+
             return;
         }
 
@@ -1076,7 +1263,9 @@ public sealed class EditorReviewCommandMap
         {
             var inlineLength = DocumentEditHelpers.GetInlineLength(inline);
             var inlineEnd = position + inlineLength;
-            if (inlineEnd <= start || position >= end)
+            if (inline is BookmarkStartInline or BookmarkEndInline
+                or CommentRangeStartInline or CommentRangeEndInline or CommentReferenceInline
+                || inlineEnd <= start || position >= end)
             {
                 newInlines.Add(inline);
             }

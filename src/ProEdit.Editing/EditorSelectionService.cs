@@ -1,4 +1,4 @@
-﻿﻿﻿using ProEdit.Documents;
+﻿﻿﻿﻿﻿using ProEdit.Documents;
 using ProEdit.Layout;
 using ProEdit.Primitives;
 
@@ -1576,6 +1576,157 @@ public sealed class EditorSelectionService
     {
         var localX = GetLineLocalX(line.X, line.Y, line.TextDirection, x, y);
         return GetOffsetFromLineLocal(line, localX);
+    }
+
+    /// <summary>命中正文链接时返回链接信息，查询过程不改变选区。</summary>
+    public HyperlinkInfo? FindHyperlinkAtPoint(float x, float y)
+    {
+        var layout = _layoutService.Layout;
+        var lineIndex = FindLineIndexFromPoint(x, y, out var line);
+        if (lineIndex >= 0 && line.ParagraphIndex >= 0 && IsHyperlinkLineHit(line, x, y))
+        {
+            return FindHyperlinkOnLine(line, x, y);
+        }
+
+        // 同一高度可能有多列的表格文字，Y 索引只返回其中一行。
+        // 只在表格行未命中时按单元格范围确认点击归属。
+        if (lineIndex < 0 || !line.IsInTable)
+        {
+            return null;
+        }
+
+        foreach (var candidate in layout.Lines)
+        {
+            if (candidate.IsInTable && candidate.ParagraphIndex >= 0 && IsHyperlinkLineHit(candidate, x, y))
+            {
+                return FindHyperlinkOnLine(candidate, x, y);
+            }
+        }
+        return null;
+    }
+
+    private static bool IsHyperlinkLineHit(LayoutLine line, float x, float y)
+    {
+        return IsPointWithinLine(line.X, line.Y, line.TextDirection, line.Width, line.LineHeight, x, y);
+    }
+
+    private HyperlinkInfo? FindHyperlinkOnLine(LayoutLine line, float x, float y)
+    {
+        if (line.Length <= 0)
+        {
+            return null;
+        }
+
+        var localX = GetLineLocalX(line.X, line.Y, line.TextDirection, x, y);
+        var segments = BuildVisualSegments(line.TextSpan, line.IsRtl, line.Runs, line.Images, line.Shapes, line.Charts, line.Equations);
+        foreach (var segment in segments)
+        {
+            if (!segment.IsText || segment.Length <= 0 || localX < segment.X || localX >= segment.X + segment.Width)
+            {
+                continue;
+            }
+
+            var segmentX = localX - segment.X;
+            if (segment.IsRtl)
+            {
+                segmentX = segment.Width - segmentX;
+            }
+            var offset = line.StartOffset + segment.StartOffset
+                + Math.Min(GetOffsetForSegmentX(segment, segmentX), segment.Length - 1);
+            var position = 0;
+            foreach (var inline in GetParagraphAt(_layoutService.Layout, line.ParagraphIndex).Inlines)
+            {
+                position += DocumentEditHelpers.GetInlineLength(inline);
+                if (offset < position)
+                {
+                    return (inline as RunInline)?.Hyperlink;
+                }
+            }
+            break;
+        }
+        return null;
+    }
+
+    /// <summary>命中正文脚注或尾注引用时返回注释目标，查询过程不改变选区。</summary>
+    public NoteReferenceHit? FindNoteReferenceAtPoint(float x, float y)
+    {
+        var layout = _layoutService.Layout;
+        var lineIndex = FindLineIndexFromPoint(x, y, out var line);
+        if (lineIndex >= 0 && line.ParagraphIndex >= 0 && IsHyperlinkLineHit(line, x, y))
+        {
+            var hit = FindNoteReferenceOnLine(line, x, y);
+            if (hit is not null)
+            {
+                return hit;
+            }
+        }
+
+        // 同一高度可能有多列的表格文字，按单元格范围再确认一次。
+        if (lineIndex < 0 || !line.IsInTable)
+        {
+            return null;
+        }
+
+        foreach (var candidate in layout.Lines)
+        {
+            if (candidate.IsInTable && candidate.ParagraphIndex >= 0 && IsHyperlinkLineHit(candidate, x, y))
+            {
+                var hit = FindNoteReferenceOnLine(candidate, x, y);
+                if (hit is not null)
+                {
+                    return hit;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private NoteReferenceHit? FindNoteReferenceOnLine(LayoutLine line, float x, float y)
+    {
+        if (line.Length <= 0)
+        {
+            return null;
+        }
+
+        var localX = GetLineLocalX(line.X, line.Y, line.TextDirection, x, y);
+        var segments = BuildVisualSegments(line.TextSpan, line.IsRtl, line.Runs, line.Images, line.Shapes, line.Charts, line.Equations);
+        foreach (var segment in segments)
+        {
+            if (!segment.IsText || segment.Length <= 0 || localX < segment.X || localX >= segment.X + segment.Width)
+            {
+                continue;
+            }
+
+            var segmentX = localX - segment.X;
+            if (segment.IsRtl)
+            {
+                segmentX = segment.Width - segmentX;
+            }
+
+            var offset = line.StartOffset + segment.StartOffset
+                + Math.Min(GetOffsetForSegmentX(segment, segmentX), segment.Length - 1);
+            var position = 0;
+            foreach (var inline in GetParagraphAt(_layoutService.Layout, line.ParagraphIndex).Inlines)
+            {
+                var start = position;
+                position += DocumentEditHelpers.GetInlineLength(inline);
+                if (offset < position)
+                {
+                    var referencePosition = new TextPosition(line.ParagraphIndex, start);
+                    return inline switch
+                    {
+                        FootnoteReferenceInline footnote => new NoteReferenceHit(true, footnote.Id, referencePosition),
+                        EndnoteReferenceInline endnote => new NoteReferenceHit(false, endnote.Id, referencePosition),
+                        _ => null
+                    };
+                }
+            }
+
+            break;
+        }
+
+        return null;
     }
 
     private int GetOffsetFromLineLocal(LayoutLine line, float localX)

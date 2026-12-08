@@ -17,3 +17,12 @@ public interface IProofingService
     void RefreshAll();
     void RefreshParagraph(int paragraphIndex);
 }
+
+/// <summary>
+/// 校对能力查询：无词典的语言必须显示“未启用”，不能当作“没有错误”。
+/// </summary>
+public interface IProofingCapabilityService
+{
+    bool IsSpellingAvailable(string? language);
+    IReadOnlyList<string> GetSpellingLanguages();
+}

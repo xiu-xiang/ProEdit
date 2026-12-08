@@ -86,25 +86,14 @@ public partial class HyperlinkDialog : Window
             return false;
         }
 
-        if (Uri.TryCreate(trimmedAddress, UriKind.Absolute, out var uri))
-        {
-            if (uri.Scheme is "http" or "https" or "mailto" or "file" or "ftp")
-            {
-                message = string.Empty;
-                return true;
-            }
-
-            message = $"Unsupported URI scheme: {uri.Scheme}.";
-            return false;
-        }
-
-        if (Uri.TryCreate(trimmedAddress, UriKind.Relative, out _))
+        // 与核心命令使用相同协议白名单，避免界面接受不可打开的地址。
+        if (EditorHyperlinkPolicy.TryGetExternalUri(trimmedAddress, out _))
         {
             message = string.Empty;
             return true;
         }
 
-        message = "Enter a valid address.";
+        message = "Enter an HTTP, HTTPS, or mailto address.";
         return false;
     }
 

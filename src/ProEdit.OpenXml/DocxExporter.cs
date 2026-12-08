@@ -4054,6 +4054,13 @@ public sealed class DocxExporter
                         index++;
                     }
 
+                    if (revisionStart.Revision.Kind == RevisionKind.FormatChange)
+                    {
+                        // 格式修订暂无 rPrChange 写回，按当前格式导出为普通内容。
+                        AppendInlineSequence(container, revisionInlines, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts, null);
+                        continue;
+                    }
+
                     var revisionElement = BuildRunRevisionElement(revisionStart.Revision);
                     AppendInlineSequence(revisionElement, revisionInlines, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts, revisionStart.Revision.Kind);
                     container.AppendChild(revisionElement);
@@ -4546,7 +4553,6 @@ public sealed class DocxExporter
             RevisionKind.MoveTo => new MoveToRun(),
             _ => new InsertedRun()
         };
-
         ApplyRevisionMetadata(element, revision);
         return element;
     }

@@ -1,4 +1,4 @@
-﻿﻿﻿using System.Buffers;
+﻿﻿﻿﻿﻿using System.Buffers;
 using System.Linq;
 using ProEdit.Documents;
 using ProEdit.Editing;
@@ -20,20 +20,20 @@ public sealed class EditorTableCommandMap
 
     public void Register()
     {
-        _router.RegisterAction(EditorTableCommandIds.Rows.InsertAbove, (_, __) => InsertRow(insertAbove: true), CanEditTable);
-        _router.RegisterAction(EditorTableCommandIds.Rows.InsertBelow, (_, __) => InsertRow(insertAbove: false), CanEditTable);
+        _router.RegisterAction(EditorTableCommandIds.Rows.InsertAbove, (_, __) => InsertRow(insertAbove: true), CanEditTableStructure);
+        _router.RegisterAction(EditorTableCommandIds.Rows.InsertBelow, (_, __) => InsertRow(insertAbove: false), CanEditTableStructure);
         _router.RegisterAction(EditorTableCommandIds.Rows.Delete, (_, __) => DeleteRow(),
-            (context, payload) => CanEditTable(context, payload) && _session.TableSelectionKind != TableSelectionKind.Columns);
+            (context, payload) => CanEditTableStructure(context, payload) && _session.TableSelectionKind != TableSelectionKind.Columns);
 
-        _router.RegisterAction(EditorTableCommandIds.Columns.InsertLeft, (_, __) => InsertColumn(insertLeft: true), CanEditTable);
-        _router.RegisterAction(EditorTableCommandIds.Columns.InsertRight, (_, __) => InsertColumn(insertLeft: false), CanEditTable);
+        _router.RegisterAction(EditorTableCommandIds.Columns.InsertLeft, (_, __) => InsertColumn(insertLeft: true), CanEditTableStructure);
+        _router.RegisterAction(EditorTableCommandIds.Columns.InsertRight, (_, __) => InsertColumn(insertLeft: false), CanEditTableStructure);
         _router.RegisterAction(EditorTableCommandIds.Columns.Delete, (_, __) => DeleteColumn(),
-            (context, payload) => CanEditTable(context, payload) && _session.TableSelectionKind != TableSelectionKind.Rows);
+            (context, payload) => CanEditTableStructure(context, payload) && _session.TableSelectionKind != TableSelectionKind.Rows);
 
-        _router.RegisterAction(EditorTableCommandIds.Delete.Table, (_, __) => DeleteTable(), CanEditTable);
+        _router.RegisterAction(EditorTableCommandIds.Delete.Table, (_, __) => DeleteTable(), CanEditTableStructure);
 
-        _router.RegisterAction(EditorTableCommandIds.Merge.Cells, (_, __) => MergeCells(), CanEditTable);
-        _router.RegisterAction(EditorTableCommandIds.Merge.Split, (_, __) => SplitCells(), CanEditTable);
+        _router.RegisterAction(EditorTableCommandIds.Merge.Cells, (_, __) => MergeCells(), CanEditTableStructure);
+        _router.RegisterAction(EditorTableCommandIds.Merge.Split, (_, __) => SplitCells(), CanEditTableStructure);
 
         _router.RegisterAction(EditorTableCommandIds.Layout.AutoFitContents, (_, __) => AutoFitContents(), CanEditTable);
         _router.RegisterAction(EditorTableCommandIds.Layout.AutoFitWindow, (_, __) => AutoFitWindow(), CanEditTable);
@@ -66,6 +66,15 @@ public sealed class EditorTableCommandMap
         }
 
         return TryGetTableContext(out _);
+    }
+
+    /// <summary>
+    /// 跟踪修订模式下表格结构变更尚不能记录为修订，禁用而非静默修改结构。
+    /// 单元格内文字编辑不受此限制，仍按插入/删除修订跟踪。
+    /// </summary>
+    private bool CanEditTableStructure(RibbonContextSnapshot? context, object? payload)
+    {
+        return !_session.Document.TrackChangesEnabled && CanEditTable(context, payload);
     }
 
     private bool TryGetTableContext(out TableContext context)
@@ -198,7 +207,9 @@ public sealed class EditorTableCommandMap
         var table = range.Table;
         if (table.Rows.Count == 0)
         {
-            table.Rows.Add(BuildEmptyRow(GetColumnCount(table)));
+            var emptyRow = BuildEmptyRow(GetColumnCount(table));
+            table.Rows.Add(emptyRow);
+            PublishInsertedRow(emptyRow);
             _session.RefreshLayout();
             return;
         }
@@ -214,11 +225,32 @@ public sealed class EditorTableCommandMap
         insertIndex = Math.Clamp(insertIndex, 0, table.Rows.Count);
         var templateIndex = insertAbove ? rowStart : Math.Clamp(rowEnd, 0, table.Rows.Count - 1);
         var templateRow = table.Rows[templateIndex];
+        var insertParagraph = FindRowStartParagraph(templateRow, insertAbove ? 0 : CountParagraphs(templateRow));
         // 合并范围只决定插入边界，一次命令始终新增一行，避免将合并跨度当作数量。
         var newRow = BuildRowFromTemplate(table, templateRow, insertIndex);
         table.Rows.Insert(insertIndex, newRow);
+        PublishParagraphReplacement(insertParagraph, 0, CountParagraphs(newRow));
 
         _session.RefreshLayout();
+    }
+
+    private void PublishInsertedRow(TableRow row)
+    {
+        var start = FindRowStartParagraph(row, 0);
+        PublishParagraphReplacement(start, 0, CountParagraphs(row));
+    }
+
+    private int FindRowStartParagraph(TableRow row, int skippedParagraphs)
+    {
+        // 插入点取该行首段的展平段落索引，跳过行内已有段落即可定位行尾。
+        var first = FindFirstParagraph(row);
+        if (first is null)
+        {
+            return -1;
+        }
+
+        var index = FindParagraphIndex(_session.Document, first);
+        return index < 0 ? index : index + skippedParagraphs;
     }
 
     private void InsertColumn(bool insertLeft)
@@ -231,7 +263,9 @@ public sealed class EditorTableCommandMap
         var table = range.Table;
         if (table.Rows.Count == 0)
         {
-            table.Rows.Add(BuildEmptyRow(GetColumnCount(table)));
+            var emptyRow = BuildEmptyRow(GetColumnCount(table));
+            table.Rows.Add(emptyRow);
+            PublishInsertedRow(emptyRow);
             _session.RefreshLayout();
             return;
         }
@@ -251,7 +285,7 @@ public sealed class EditorTableCommandMap
 
         var insertIndex = insertLeft ? columnStart : columnEnd + 1;
         // 选区跨度不代表插入数量，左右插入操作均只增加一列。
-        InsertColumnAt(table, insertIndex);
+        InsertColumnAt(table, insertIndex, PublishInsertedCell);
 
         SynchronizeColumnMetrics(table);
         _session.RefreshLayout();
@@ -262,11 +296,23 @@ public sealed class EditorTableCommandMap
         if (!TryGetStructuralRange(out var range)) return;
         var table = range.Table;
         if (range.RowStart == 0 && range.RowEnd >= table.Rows.Count - 1) { RemoveTable(table); return; }
+        var startParagraph = FindRowStartParagraph(table.Rows[Math.Clamp(range.RowStart, 0, table.Rows.Count - 1)], 0);
+        var removedParagraphs = CountParagraphs(table, range.RowStart, range.RowEnd);
+        var migratesContent = DeleteRowMigratesContent(table, range.RowStart, range.RowEnd);
         // 删除纵向合并起始行前，先把锚格内容迁移到首个存活的延续行，避免丢文本。
         MigrateVerticalMergeContentBeforeDelete(table, range.RowStart, range.RowEnd);
         for (var row = Math.Min(range.RowEnd, table.Rows.Count - 1); row >= range.RowStart; row--) table.Rows.RemoveAt(row);
         NormalizeVerticalMerges(table);
         RestoreCaretAfterStructureChange(table, range.RowStart);
+        if (migratesContent)
+        {
+            // 内容跨行移动后位置不是线性平移，交由锚点按稳定身份重新定位。
+            InvalidatePositionMaps();
+        }
+        else
+        {
+            PublishParagraphReplacement(startParagraph, removedParagraphs, 0);
+        }
     }
 
     private void DeleteColumn()
@@ -291,6 +337,8 @@ public sealed class EditorTableCommandMap
         // 按实际父容器删除；嵌套表格不会误删外层表格。
         var replacement = new ParagraphBlock();
         if (!ReplaceTable(_session.Document.Blocks, table, replacement)) return;
+        // 整个表格被替换为一段正文，表格内外的原位置不能线性换算。
+        InvalidatePositionMaps();
         _session.RefreshLayout();
         for (var index = 0; index < _session.Document.ParagraphCount; index++)
             if (ReferenceEquals(_session.Document.GetParagraph(index), replacement))
@@ -537,6 +585,8 @@ public sealed class EditorTableCommandMap
             originCell.ColumnSpan = mergeWidth;
         }
 
+        // 合并把多个单元格内容移到起始格，原位置无法线性换算。
+        InvalidatePositionMaps();
         _session.RefreshLayout();
     }
 
@@ -585,6 +635,8 @@ public sealed class EditorTableCommandMap
             }
         }
 
+        // 拆分把起始格内容留在首格并为其余格新建段落，锚点按稳定身份重新定位。
+        InvalidatePositionMaps();
         _session.RefreshLayout();
     }
 
@@ -1016,7 +1068,7 @@ public sealed class EditorTableCommandMap
         return row;
     }
 
-    private static void InsertColumnAt(TableBlock table, int insertIndex)
+    private static void InsertColumnAt(TableBlock table, int insertIndex, Action<TableCell>? insertedCell = null)
     {
         var columnCount = Math.Max(1, GetColumnCount(table));
         insertIndex = Math.Clamp(insertIndex, 0, columnCount);
@@ -1063,14 +1115,18 @@ public sealed class EditorTableCommandMap
 
                 if (insertIndex == cellStart)
                 {
-                    row.Cells.Insert(cellIndex, CreateCellFromTemplate(cell));
+                    var newCell = CreateCellFromTemplate(cell);
+                    row.Cells.Insert(cellIndex, newCell);
+                    insertedCell?.Invoke(newCell);
                     inserted = true;
                     break;
                 }
 
                 if (insertIndex == cellEnd)
                 {
-                    row.Cells.Insert(cellIndex + 1, CreateCellFromTemplate(cell));
+                    var newCell = CreateCellFromTemplate(cell);
+                    row.Cells.Insert(cellIndex + 1, newCell);
+                    insertedCell?.Invoke(newCell);
                     inserted = true;
                     break;
                 }
@@ -1093,7 +1149,7 @@ public sealed class EditorTableCommandMap
         }
     }
 
-    private static void RemoveColumnAt(TableBlock table, int columnIndex)
+    private void RemoveColumnAt(TableBlock table, int columnIndex)
     {
         var columnCount = GetColumnCount(table);
         if (columnCount <= 1)
@@ -1137,11 +1193,19 @@ public sealed class EditorTableCommandMap
             }
             else
             {
+                // 删除真实单元格会移除其段落，发布旧范围到新范围的映射。
+                var startParagraph = FindParagraphIndex(_session.Document, FindFirstParagraph(cell.Blocks));
+                var removedParagraphs = CountParagraphs(cell.Blocks);
                 row.Cells.RemoveAt(cellIndex);
+                var replacementParagraphs = 0;
                 if (row.Cells.Count == 0)
                 {
-                    row.Cells.Add(CreateCellFromTemplate(null));
+                    var replacement = CreateCellFromTemplate(null);
+                    row.Cells.Add(replacement);
+                    replacementParagraphs = CountParagraphs(replacement.Blocks);
                 }
+
+                PublishParagraphReplacement(startParagraph, removedParagraphs, replacementParagraphs);
             }
         }
 
@@ -1488,6 +1552,168 @@ public sealed class EditorTableCommandMap
         }
 
         return paragraphIndex;
+    }
+
+    private void PublishInsertedCell(TableCell cell)
+    {
+        var start = FindParagraphIndex(_session.Document, FindFirstParagraph(cell.Blocks));
+        PublishParagraphReplacement(start, 0, CountParagraphs(cell.Blocks));
+    }
+
+    private void PublishParagraphReplacement(int startParagraph, int oldParagraphs, int newParagraphs)
+    {
+        if (oldParagraphs == 0 && newParagraphs == 0)
+        {
+            return;
+        }
+
+        if (startParagraph < 0)
+        {
+            // 无法定位展平段落起点时不能给出错误映射，转为失效让锚点重新定位。
+            InvalidatePositionMaps();
+            return;
+        }
+
+        if (_session is IEditorPositionMapPublisher publisher)
+        {
+            publisher.PublishPositionMap(
+                new TextPosition(startParagraph, 0),
+                new TextPosition(startParagraph + Math.Max(0, oldParagraphs), 0),
+                new TextPosition(startParagraph + Math.Max(0, newParagraphs), 0));
+        }
+    }
+
+    private void InvalidatePositionMaps()
+    {
+        if (_session is IEditorPositionMapPublisher publisher)
+        {
+            publisher.InvalidatePositions();
+        }
+    }
+
+    private static ParagraphBlock? FindFirstParagraph(TableRow row)
+    {
+        foreach (var cell in row.Cells)
+        {
+            if (FindFirstParagraph(cell.Blocks) is { } paragraph)
+            {
+                return paragraph;
+            }
+        }
+
+        return null;
+    }
+
+    private static ParagraphBlock? FindFirstParagraph(IReadOnlyList<Block> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case ParagraphBlock paragraph:
+                    return paragraph;
+                case TableBlock table:
+                    foreach (var row in table.Rows)
+                    {
+                        if (FindFirstParagraph(row) is { } nested)
+                        {
+                            return nested;
+                        }
+                    }
+
+                    break;
+            }
+        }
+
+        return null;
+    }
+
+    private static int FindParagraphIndex(Document document, ParagraphBlock? paragraph)
+    {
+        if (paragraph is null)
+        {
+            return -1;
+        }
+
+        var count = document.ParagraphCount;
+        for (var index = 0; index < count; index++)
+        {
+            if (ReferenceEquals(document.GetParagraph(index), paragraph))
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    private static int CountParagraphs(TableBlock table, int rowStart, int rowEnd)
+    {
+        rowStart = Math.Max(0, rowStart);
+        rowEnd = Math.Min(rowEnd, table.Rows.Count - 1);
+        var count = 0;
+        for (var rowIndex = rowStart; rowIndex <= rowEnd; rowIndex++)
+        {
+            count += CountParagraphs(table.Rows[rowIndex]);
+        }
+
+        return count;
+    }
+
+    private static int CountParagraphs(TableRow row)
+    {
+        var count = 0;
+        foreach (var cell in row.Cells)
+        {
+            count += CountParagraphs(cell.Blocks);
+        }
+
+        return count;
+    }
+
+    private static int CountParagraphs(IReadOnlyList<Block> blocks)
+    {
+        var count = 0;
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case ParagraphBlock:
+                    count++;
+                    break;
+                case TableBlock table:
+                    foreach (var row in table.Rows)
+                    {
+                        count += CountParagraphs(row);
+                    }
+
+                    break;
+            }
+        }
+
+        return count;
+    }
+
+    private static bool DeleteRowMigratesContent(TableBlock table, int rowStart, int rowEnd)
+    {
+        var lastRemoved = Math.Min(rowEnd, table.Rows.Count - 1);
+        if (lastRemoved < 0 || lastRemoved + 1 >= table.Rows.Count)
+        {
+            return false;
+        }
+
+        for (var rowIndex = Math.Max(0, rowStart); rowIndex <= lastRemoved; rowIndex++)
+        {
+            foreach (var cell in table.Rows[rowIndex].Cells)
+            {
+                if (cell.VerticalMerge == TableCellVerticalMerge.Restart)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private bool TryGetTableLayout(TableBlock table, out TableLayout layout)

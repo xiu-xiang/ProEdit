@@ -36,6 +36,62 @@ internal static class ReviewingHelpers
         return anchors;
     }
 
+    public static Dictionary<int, TextRange> BuildCommentRanges(Document document)
+    {
+        var ranges = new Dictionary<int, TextRange>();
+        // 起始标记可能位于前一段，范围需跨段累计。
+        var openStarts = new Dictionary<int, TextPosition>();
+        foreach (var (paragraph, paragraphIndex) in EnumerateParagraphs(document))
+        {
+            if (paragraph.Inlines.Count == 0)
+            {
+                continue;
+            }
+
+            var offset = 0;
+            foreach (var inline in paragraph.Inlines)
+            {
+                switch (inline)
+                {
+                    case CommentRangeStartInline start:
+                        openStarts.TryAdd(start.Id, new TextPosition(paragraphIndex, offset));
+                        break;
+                    case CommentRangeEndInline end:
+                        if (openStarts.TryGetValue(end.Id, out var startPosition))
+                        {
+                            ranges[end.Id] = new TextRange(startPosition, new TextPosition(paragraphIndex, offset));
+                            openStarts.Remove(end.Id);
+                        }
+                        else
+                        {
+                            ranges.TryAdd(end.Id, new TextRange(new TextPosition(paragraphIndex, offset), new TextPosition(paragraphIndex, offset)));
+                        }
+
+                        break;
+                    case CommentReferenceInline reference:
+                        if (!ranges.ContainsKey(reference.Id)
+                            && !openStarts.ContainsKey(reference.Id))
+                        {
+                            var position = new TextPosition(paragraphIndex, offset);
+                            ranges[reference.Id] = new TextRange(position, position);
+                        }
+
+                        break;
+                }
+
+                offset += DocumentEditHelpers.GetInlineLength(inline);
+            }
+        }
+
+        // 删除正文后可能只剩起始标记，此时批注退化为删除边界的空范围。
+        foreach (var pair in openStarts)
+        {
+            ranges.TryAdd(pair.Key, new TextRange(pair.Value, pair.Value));
+        }
+
+        return ranges;
+    }
+
     public static string BuildCommentText(CommentDefinition comment)
     {
         if (comment.Blocks.Count == 0)

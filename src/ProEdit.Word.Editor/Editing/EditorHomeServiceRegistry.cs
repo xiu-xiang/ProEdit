@@ -85,6 +85,11 @@ public static class EditorHomeServiceRegistry
         services.Register<IEditorHistorySnapshotService>(historySnapshotService);
         services.Register<IUndoRedoService>(undoRedoService);
         services.Register<IEditorDocumentState>(undoRedoService);
+        if (session is IEditorPositionMapSource positionMaps)
+        {
+            // 正文与子故事各自注册，宿主在当前活动故事中取得变换。
+            services.Register<IEditorPositionMapSource>(positionMaps);
+        }
         services.Register<IFindReplaceService>(findReplaceService);
         // 插入图片前统一做格式与像素预算检查，避免损坏或超大媒体进入模型。
         services.Register<IImageAssetInspector>(new ImageAssetInspector());

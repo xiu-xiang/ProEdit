@@ -7770,7 +7770,10 @@ public sealed class DocumentLayouter
                     }
 
                     var placeholderText = ResolvePlaceholderText(controlStart.Properties);
-                    var boundValue = ResolveContentControlValue(controlStart.Properties, document);
+                    var boundValue = ResolveContentControlValue(
+                        controlStart.Properties,
+                        document,
+                        ContentControlValueResolver.ResolveDocumentCulture(document));
                     contentControls.Add(new ContentControlState(controlStart.Properties, paragraphStyle, placeholderText, boundValue));
                     break;
                 }
@@ -7966,6 +7969,7 @@ public sealed class DocumentLayouter
         {
             case RevisionKind.Insert:
             case RevisionKind.MoveTo:
+            case RevisionKind.FormatChange:
                 style.Color = RevisionInsertColor;
                 style.Underline = true;
                 style.UnderlineStyle = DocUnderlineStyle.Single;
@@ -7992,9 +7996,12 @@ public sealed class DocumentLayouter
         return ContentControlValueResolver.ResolvePlaceholderText(properties);
     }
 
-    private static string? ResolveContentControlValue(ContentControlProperties properties, Document document)
+    private static string? ResolveContentControlValue(
+        ContentControlProperties properties,
+        Document document,
+        System.Globalization.CultureInfo culture)
     {
-        return ContentControlValueResolver.ResolveContentControlValue(properties, document);
+        return ContentControlValueResolver.ResolveContentControlValue(properties, document, culture);
     }
 
     private static bool TryResolveStructuredContentControlValue(ContentControlProperties properties, out string value)

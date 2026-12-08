@@ -77,27 +77,46 @@ public sealed class EditorCommandInputRouter : IEditorInputRouter
             return true;
         }
 
-        _dispatcher.Dispatch(new InsertTextCommand(text.ToString()), _session);
-        TryApplyAutoCorrect(text);
+        if (_autoCorrect is not null)
+        {
+            // 输入与自动更正合并为同一撤销单元，撤销一次即恢复原始键入。
+            _dispatcher.Dispatch(new AutoCorrectInsertCommand(text.ToString(), _autoCorrect), _session);
+        }
+        else
+        {
+            _dispatcher.Dispatch(new InsertTextCommand(text.ToString()), _session);
+        }
+
         return true;
     }
 
-    private void TryApplyAutoCorrect(ReadOnlySpan<char> insertedText)
+    /// <summary>在一次可撤销命令内完成文字提交与分隔符触发的自动更正。</summary>
+    private sealed class AutoCorrectInsertCommand : IEditorUndoableCommand
     {
-        if (_autoCorrect is null)
+        private readonly string _text;
+        private readonly IAutoCorrectService _autoCorrect;
+
+        public AutoCorrectInsertCommand(string text, IAutoCorrectService autoCorrect)
         {
-            return;
+            _text = text;
+            _autoCorrect = autoCorrect;
         }
 
-        if (!_autoCorrect.TryGetReplacement(_session, insertedText, out var replacement))
-        {
-            return;
-        }
+        public bool IsUndoable => true;
 
-        var start = new TextPosition(replacement.ParagraphIndex, replacement.StartOffset);
-        var end = new TextPosition(replacement.ParagraphIndex, replacement.StartOffset + replacement.Length);
-        _session.SetSelection(new TextRange(start, end), SelectionUpdateMode.Replace);
-        _dispatcher.Dispatch(new InsertTextCommand(replacement.Replacement), _session);
+        public void Execute(IEditorMutableSession session)
+        {
+            session.InsertText(_text);
+            if (!_autoCorrect.TryGetReplacement(session, _text.AsSpan(), out var replacement))
+            {
+                return;
+            }
+
+            var start = new TextPosition(replacement.ParagraphIndex, replacement.StartOffset);
+            var end = new TextPosition(replacement.ParagraphIndex, replacement.StartOffset + replacement.Length);
+            session.SetSelection(new TextRange(start, end), SelectionUpdateMode.Replace);
+            session.InsertText(replacement.Replacement);
+        }
     }
 
     public bool HandleKey(EditorKey key, EditorKeyEventKind kind, EditorModifiers modifiers)

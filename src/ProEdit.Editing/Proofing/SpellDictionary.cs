@@ -9,6 +9,10 @@ public sealed class SpellDictionary
     private readonly HashSet<string> _ignoredWords = new(StringComparer.OrdinalIgnoreCase);
 
     public WordList WordList { get; }
+    /// <summary>用户词典中已接受的词，用于持久化。</summary>
+    public IReadOnlyCollection<string> UserWords => _userWords;
+    /// <summary>本次校对被忽略的词，用于持久化。</summary>
+    public IReadOnlyCollection<string> IgnoredWords => _ignoredWords;
 
     private SpellDictionary(WordList wordList)
     {

@@ -331,6 +331,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
     public event EventHandler<EquationInline?>? SelectedEquationChanged;
     public event EventHandler? EditorStateChanged;
     public event EventHandler? ZoomChanged;
+    /// <summary>双击正文脚注或尾注引用时触发，由宿主打开对应注释故事。</summary>
+    public event EventHandler<NoteReferenceHit>? NoteReferenceInvoked;
 
     public bool ShowInvisibles
     {
@@ -879,11 +881,142 @@ public sealed class DocumentView : Control, ILogicalScrollable
         }
 
         var effectiveOffset = GetEffectiveScrollOffset();
+        if (TryFollowHyperlink(e))
+        {
+            e.Handled = true;
+            return;
+        }
+        if (TryInvokeNoteReference(e))
+        {
+            e.Handled = true;
+            return;
+        }
         if (_inputAdapter.HandlePointerPressed(e, effectiveOffset, _zoomFactor, this))
         {
             _isSelecting = true;
             e.Pointer.Capture(this);
             e.Handled = true;
+        }
+    }
+
+    private bool TryFollowHyperlink(PointerPressedEventArgs e, HeaderFooterHit? storyHit = null)
+    {
+        if (e.ClickCount != 2 || e.KeyModifiers != KeyModifiers.None
+            || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed
+            || !TryGetDocumentPoint(e, out var x, out var y))
+        {
+            return false;
+        }
+
+        var story = storyHit.HasValue ? _headerFooterSession?.Editor : null;
+        // 子故事布局以页眉页脚区域为原点，正文布局使用文档坐标。
+        var link = storyHit is { } hit && story is not null
+            ? story.FindHyperlinkAtPoint(x - hit.OriginX, y - hit.OriginY)
+            : _editor.FindHyperlinkAtPoint(x, y);
+        if (link is null)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(link.Uri))
+        {
+            // 导入的链接仍须通过白名单，外部打开交给 Avalonia 宿主。
+            if (!EditorHyperlinkPolicy.TryGetExternalUri(link.Uri, out var uri)
+                || TopLevel.GetTopLevel(this) is not { } host)
+            {
+                return false;
+            }
+            _ = LaunchHyperlinkAsync(host, uri!);
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(link.Anchor))
+        {
+            return false;
+        }
+
+        if (story is not null && DocumentBookmarkIndex.TryFindBodyPosition(story.Document, link.Anchor, out var local))
+        {
+            story.SetSelection(new TextRange(local, local));
+            return true;
+        }
+
+        if (DocumentBookmarkIndex.TryFindBodyPosition(_editor.Document, link.Anchor, out var position))
+        {
+            EndHeaderFooterEdit();
+            GoToPosition(position);
+            return true;
+        }
+
+        return !_isReadOnly && TryNavigateToHeaderFooterBookmark(link.Anchor);
+    }
+
+    private bool TryNavigateToHeaderFooterBookmark(string anchor)
+    {
+        var visited = new HashSet<HeaderFooter>(ReferenceEqualityComparer.Instance);
+        for (var page = 0; page < _editor.Layout.Pages.Count; page++)
+        {
+            if (TryNavigateToHeaderFooterBookmark(page, HeaderFooterEditMode.Header, anchor, visited)
+                || TryNavigateToHeaderFooterBookmark(page, HeaderFooterEditMode.Footer, anchor, visited))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool TryNavigateToHeaderFooterBookmark(
+        int page, HeaderFooterEditMode mode, string anchor, HashSet<HeaderFooter> visited)
+    {
+        // 只定位实际在页面上生效的变体，链接到前节的容器只查找一次。
+        if (!TryBuildHeaderFooterHit(page, mode, out var hit) || !visited.Add(hit.Target.Container)
+            || !DocumentBookmarkIndex.TryFindStoryPosition(hit.Target.Container.Blocks, anchor, out var position)
+            || !BeginHeaderFooterEdit(hit) || _headerFooterSession is not { } session)
+        {
+            return false;
+        }
+
+        session.Editor.SetSelection(new TextRange(position, position));
+        ScrollToPage(page);
+        var bottom = hit.Region.Bottom * _zoomFactor;
+        if (bottom > Offset.Y + Bounds.Height)
+        {
+            Offset = new Vector(Offset.X, Math.Max(0, bottom - Bounds.Height));
+        }
+        return true;
+    }
+
+    private bool TryInvokeNoteReference(PointerPressedEventArgs e)
+    {
+        // 注释面板可编辑注文，只读文档不通过双击进入。
+        if (_isReadOnly || e.ClickCount != 2 || e.KeyModifiers != KeyModifiers.None
+            || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed
+            || !TryGetDocumentPoint(e, out var x, out var y))
+        {
+            return false;
+        }
+
+        var reference = _editor.FindNoteReferenceAtPoint(x, y);
+        if (reference is null)
+        {
+            return false;
+        }
+
+        // 注释内容由独立面板编辑，正文只负责把命中目标交给宿主。
+        NoteReferenceInvoked?.Invoke(this, reference.Value);
+        return true;
+    }
+
+    private static async Task LaunchHyperlinkAsync(TopLevel host, Uri uri)
+    {
+        try
+        {
+            await host.Launcher.LaunchUriAsync(uri);
+        }
+        catch (Exception)
+        {
+            // 外部程序不可用时，编辑器仍可继续操作。
+            System.Diagnostics.Trace.TraceWarning("宿主未能打开文档链接。");
         }
     }
 
@@ -3672,6 +3805,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
             RevisionKind.Delete => "Deleted",
             RevisionKind.MoveFrom => "Moved From",
             RevisionKind.MoveTo => "Moved To",
+            RevisionKind.FormatChange => "Formatted",
             _ => "Revision"
         };
 
@@ -7246,7 +7380,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
         }
 
         var document = BuildHeaderFooterDocument(_editor.Document, hit.Target, hit.Mode);
-        var editor = _sessionFactory.CreateController(_textMeasurer, document);
+        // 子会话使用实际页眉页脚容器的身份，重开同一容器时保持标识。
+        var editor = _sessionFactory.CreateController(_textMeasurer, document, new DocumentStoryId(hit.Target.Container));
         services = new EditorServices();
         var dispatcher = new EditorCommandDispatcher();
         new BasicEditingModule().Register(new EditorModuleContext(services, dispatcher));
@@ -7460,6 +7595,12 @@ public sealed class DocumentView : Control, ILogicalScrollable
         _isHeaderFooterSelecting = true;
         _headerFooterHit = hit;
         UpdateHeaderFooterSessionLayout(hit);
+        if (TryFollowHyperlink(e, hit))
+        {
+            _isHeaderFooterSelecting = false;
+            e.Handled = true;
+            return true;
+        }
         var offset = BuildHeaderFooterScrollOffset(hit);
         if (_headerFooterSession.InputAdapter.HandlePointerPressed(e, offset, _zoomFactor, this))
         {
