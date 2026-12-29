@@ -653,7 +653,7 @@ public sealed class DocxImporter
                 .FirstOrDefault(item => (item.Type?.Value ?? HeaderFooterValues.Default) == type);
             if (headerRef?.Id?.Value is string headerId)
             {
-                return (mainPart.GetPartById(headerId) as HeaderPart, true);
+                return (TryGetRelatedPart(mainPart, headerId) as HeaderPart, true);
             }
 
             return (null, false);
@@ -668,7 +668,7 @@ public sealed class DocxImporter
                 .FirstOrDefault(item => (item.Type?.Value ?? HeaderFooterValues.Default) == type);
             if (footerRef?.Id?.Value is string footerId)
             {
-                return (mainPart.GetPartById(footerId) as FooterPart, true);
+                return (TryGetRelatedPart(mainPart, footerId) as FooterPart, true);
             }
 
             return (null, false);
@@ -1556,7 +1556,7 @@ public sealed class DocxImporter
             return null;
         }
 
-        if (fontTablePart.GetPartById(relId) is not OpenXmlPart fontPart)
+        if (TryGetRelatedPart(fontTablePart, relId) is not OpenXmlPart fontPart)
         {
             return null;
         }
@@ -2214,7 +2214,7 @@ public sealed class DocxImporter
             return block;
         }
 
-        if (part.GetPartById(relId) is AlternativeFormatImportPart altPart)
+        if (TryGetRelatedPart(part, relId) is AlternativeFormatImportPart altPart)
         {
             block.ContentType = altPart.ContentType;
             block.TargetUri = altPart.Uri?.ToString();
@@ -8212,6 +8212,17 @@ public sealed class DocxImporter
         return null;
     }
 
+    /// <summary>安全解析内部关系 ID；外部关系或失效 ID 返回 null，避免损坏文档导致导入崩溃。</summary>
+    private static OpenXmlPart? TryGetRelatedPart(OpenXmlPartContainer? container, string? relationshipId)
+    {
+        if (container is null || string.IsNullOrWhiteSpace(relationshipId))
+        {
+            return null;
+        }
+
+        return container.TryGetPartById(relationshipId, out var part) ? part : null;
+    }
+
     private static byte[] ReadPartData(OpenXmlPart part)
     {
         using var stream = part.GetStream();
@@ -8437,7 +8448,7 @@ public sealed class DocxImporter
             return info;
         }
 
-        if (part.GetPartById(relId) is OpenXmlPart embeddedPart)
+        if (TryGetRelatedPart(part, relId) is OpenXmlPart embeddedPart)
         {
             info.ContentType = embeddedPart.ContentType;
             info.TargetUri = embeddedPart.Uri?.ToString();
@@ -8481,25 +8492,25 @@ public sealed class DocxImporter
         if (part is not null)
         {
             if (!string.IsNullOrWhiteSpace(info.DataRelationshipId)
-                && part.GetPartById(info.DataRelationshipId) is OpenXmlPart dataPart)
+                && TryGetRelatedPart(part, info.DataRelationshipId) is OpenXmlPart dataPart)
             {
                 info.DataPart = ReadPartData(dataPart);
             }
 
             if (!string.IsNullOrWhiteSpace(info.LayoutRelationshipId)
-                && part.GetPartById(info.LayoutRelationshipId) is OpenXmlPart layoutPart)
+                && TryGetRelatedPart(part, info.LayoutRelationshipId) is OpenXmlPart layoutPart)
             {
                 info.LayoutPart = ReadPartData(layoutPart);
             }
 
             if (!string.IsNullOrWhiteSpace(info.QuickStyleRelationshipId)
-                && part.GetPartById(info.QuickStyleRelationshipId) is OpenXmlPart stylePart)
+                && TryGetRelatedPart(part, info.QuickStyleRelationshipId) is OpenXmlPart stylePart)
             {
                 info.QuickStylePart = ReadPartData(stylePart);
             }
 
             if (!string.IsNullOrWhiteSpace(info.ColorStyleRelationshipId)
-                && part.GetPartById(info.ColorStyleRelationshipId) is OpenXmlPart colorPart)
+                && TryGetRelatedPart(part, info.ColorStyleRelationshipId) is OpenXmlPart colorPart)
             {
                 info.ColorStylePart = ReadPartData(colorPart);
             }
@@ -9671,7 +9682,7 @@ public sealed class DocxImporter
             return null;
         }
 
-        if (imageResolver.Part.GetPartById(embed) is not ImagePart imagePart)
+        if (TryGetRelatedPart(imageResolver.Part, embed) is not ImagePart imagePart)
         {
             return null;
         }
@@ -11231,7 +11242,7 @@ public sealed class DocxImporter
 
             var svgEmbed = TryGetSvgEmbedId(drawing);
             if (!string.IsNullOrWhiteSpace(svgEmbed)
-                && _part.GetPartById(svgEmbed) is ImagePart svgPart)
+                && TryGetRelatedPart(_part, svgEmbed) is ImagePart svgPart)
             {
                 var image = CreateImageFromPart(svgPart, drawing);
                 image.Effects = effects;
@@ -11254,7 +11265,7 @@ public sealed class DocxImporter
                 return placeholder;
             }
 
-            if (_part.GetPartById(embed) is not ImagePart imagePart)
+            if (TryGetRelatedPart(_part, embed) is not ImagePart imagePart)
             {
                 var placeholder = CreateDrawingPlaceholder(drawing);
                 if (placeholder is not null)
@@ -11295,7 +11306,7 @@ public sealed class DocxImporter
                 return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole");
             }
 
-            if (_part.GetPartById(idAttribute) is not ImagePart imagePart)
+            if (TryGetRelatedPart(_part, idAttribute) is not ImagePart imagePart)
             {
                 return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole");
             }
@@ -11509,7 +11520,7 @@ public sealed class DocxImporter
                 return null;
             }
 
-            if (_part.GetPartById(relId) is not ChartPart chartPart)
+            if (TryGetRelatedPart(_part, relId) is not ChartPart chartPart)
             {
                 return null;
             }
@@ -11527,8 +11538,68 @@ public sealed class DocxImporter
             {
                 Name = drawing.Descendants<DW.DocProperties>().FirstOrDefault()?.Name?.Value
             };
-
+            CollectChartRelatedParts(chartPart, chart.RelatedParts);
             return chart;
+        }
+    }
+
+    /// <summary>
+    /// 递归收集图表部件引用的原始资源（嵌入工作簿、样式、用户形状等）及外部关系，
+    /// 保证在只读保留与静态预览时不丢失关系 ID 与二进制内容。
+    /// </summary>
+    private static void CollectChartRelatedParts(OpenXmlPart chartPart, List<ChartRelatedPart> target)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal) { chartPart.Uri.OriginalString };
+        CollectChartRelatedPartsCore(chartPart, target, visited);
+    }
+
+    private static void CollectChartRelatedPartsCore(
+        OpenXmlPart parent,
+        List<ChartRelatedPart> target,
+        HashSet<string> visited)
+    {
+        foreach (var pair in parent.Parts)
+        {
+            var part = pair.OpenXmlPart;
+            var uri = part.Uri.OriginalString;
+            if (!visited.Add(uri))
+            {
+                continue;
+            }
+
+            var extension = Path.GetExtension(uri).TrimStart('.');
+            var related = new ChartRelatedPart
+            {
+                RelationshipId = pair.RelationshipId,
+                RelationshipType = part.RelationshipType ?? string.Empty,
+                ContentType = part.ContentType,
+                TargetExtension = string.IsNullOrWhiteSpace(extension) ? "bin" : extension,
+                Data = ReadPartData(part)
+            };
+            foreach (var external in part.ExternalRelationships)
+            {
+                related.Children.Add(new ChartRelatedPart
+                {
+                    IsExternal = true,
+                    RelationshipId = external.Id,
+                    RelationshipType = external.RelationshipType ?? string.Empty,
+                    TargetUri = external.Uri?.OriginalString
+                });
+            }
+
+            CollectChartRelatedPartsCore(part, related.Children, visited);
+            target.Add(related);
+        }
+
+        foreach (var external in parent.ExternalRelationships)
+        {
+            target.Add(new ChartRelatedPart
+            {
+                IsExternal = true,
+                RelationshipId = external.Id,
+                RelationshipType = external.RelationshipType ?? string.Empty,
+                TargetUri = external.Uri?.OriginalString
+            });
         }
     }
 
@@ -11621,6 +11692,9 @@ public sealed class DocxImporter
         else
         {
             model.Type = ChartType.Unknown;
+            model.UnsupportedElementName = plotArea.Elements()
+                .FirstOrDefault(element => element.LocalName.EndsWith("Chart", StringComparison.OrdinalIgnoreCase))?
+                .LocalName;
             return model;
         }
 

@@ -10054,6 +10054,8 @@ public sealed class DocxExporter
     private sealed class EmbeddedObjectWriter
     {
         private readonly OpenXmlPartContainer _container;
+        // 相同数据与内容类型的对象共享同一部件；删除其中一个对象后，剩余对象仍会重新写出其可达资源。
+        private readonly Dictionary<string, string> _relationshipIds = new(StringComparer.Ordinal);
         private int _nextShapeId = 1;
 
         public EmbeddedObjectWriter(OpenXmlPartContainer container)
@@ -10076,19 +10078,42 @@ public sealed class DocxExporter
             var resolvedId = ResolveRelationshipId(_container, embeddedObject.RelationshipId);
             if (embeddedObject.Data is { Length: > 0 })
             {
-                return AddEmbeddedPart(embeddedObject, resolvedId);
+                var contentType = ResolveContentType(embeddedObject);
+                var cacheKey = $"embedded|{contentType}|{Convert.ToHexString(SHA256.HashData(embeddedObject.Data))}";
+                if (_relationshipIds.TryGetValue(cacheKey, out var existingId))
+                {
+                    return existingId;
+                }
+
+                var embeddedId = AddEmbeddedPart(embeddedObject, resolvedId);
+                _relationshipIds[cacheKey] = embeddedId;
+                return embeddedId;
             }
 
             if (!string.IsNullOrWhiteSpace(embeddedObject.TargetUri))
             {
                 var uri = new Uri(embeddedObject.TargetUri, UriKind.RelativeOrAbsolute);
+                var cacheKey = "external|" + uri.OriginalString;
+                if (_relationshipIds.TryGetValue(cacheKey, out var existingExternalId))
+                {
+                    return existingExternalId;
+                }
+
                 var relationship = resolvedId is null
                     ? _container.AddExternalRelationship(OleObjectRelationshipType, uri)
                     : _container.AddExternalRelationship(OleObjectRelationshipType, uri, resolvedId);
+                _relationshipIds[cacheKey] = relationship.Id;
                 return relationship.Id;
             }
 
             return AddEmbeddedPart(embeddedObject, resolvedId);
+        }
+
+        private static string ResolveContentType(EmbeddedObjectInfo embeddedObject)
+        {
+            return string.IsNullOrWhiteSpace(embeddedObject.ContentType)
+                ? OleObjectContentType
+                : embeddedObject.ContentType!;
         }
 
         private string AddEmbeddedPart(EmbeddedObjectInfo embeddedObject, string? resolvedId)
@@ -10319,7 +10344,76 @@ public sealed class DocxExporter
                 chartPart.ChartSpace = BuildChartSpace(chart);
             }
 
+            if (chart.RelatedParts.Count > 0)
+            {
+                AddChartRelatedParts(chartPart, chart.RelatedParts);
+            }
+
             return _container.GetIdOfPart(chartPart);
+        }
+
+        /// <summary>
+        /// 按原始关系 ID / 类型 / 内容类型写回图表关联资源（嵌入工作簿、样式与外部链接），
+        /// 确保只读保留的图表 XML 中 r:id 引用仍可解析。
+        /// </summary>
+        private static void AddChartRelatedParts(OpenXmlPartContainer container, IReadOnlyList<ChartRelatedPart> relatedParts)
+        {
+            foreach (var related in relatedParts)
+            {
+                if (string.IsNullOrWhiteSpace(related.RelationshipType))
+                {
+                    continue;
+                }
+
+                if (related.IsExternal)
+                {
+                    if (string.IsNullOrWhiteSpace(related.TargetUri)
+                        || !Uri.TryCreate(related.TargetUri, UriKind.RelativeOrAbsolute, out var targetUri))
+                    {
+                        continue;
+                    }
+
+                    var externalId = ResolveRelationshipId(container, related.RelationshipId);
+                    if (externalId is null)
+                    {
+                        container.AddExternalRelationship(related.RelationshipType, targetUri);
+                    }
+                    else
+                    {
+                        container.AddExternalRelationship(related.RelationshipType, targetUri, externalId);
+                    }
+
+                    continue;
+                }
+
+                var contentType = string.IsNullOrWhiteSpace(related.ContentType)
+                    ? "application/octet-stream"
+                    : related.ContentType!;
+                var extension = string.IsNullOrWhiteSpace(related.TargetExtension)
+                    ? "bin"
+                    : related.TargetExtension!;
+                var resolvedId = ResolveRelationshipId(container, related.RelationshipId);
+                ExtendedPart part;
+                try
+                {
+                    part = resolvedId is null
+                        ? container.AddExtendedPart(related.RelationshipType, contentType, extension)
+                        : container.AddExtendedPart(related.RelationshipType, contentType, extension, resolvedId);
+                }
+                catch (ArgumentException)
+                {
+                    // 关系 ID 冲突或类型校验失败时退回由 SDK 生成关系 ID。
+                    part = container.AddExtendedPart(related.RelationshipType, contentType, extension);
+                }
+
+                if (related.Data is { Length: > 0 })
+                {
+                    using var stream = new MemoryStream(related.Data);
+                    part.FeedData(stream);
+                }
+
+                AddChartRelatedParts(part, related.Children);
+            }
         }
     }
 

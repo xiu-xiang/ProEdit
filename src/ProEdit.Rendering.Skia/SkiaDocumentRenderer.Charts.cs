@@ -44,9 +44,9 @@ public sealed partial class SkiaDocumentRenderer
             canvas.DrawRect(rect, borderPaint);
         }
 
-        if (model is null || (model.Series.Count == 0 && model.HierarchyRoots.Count == 0))
+        if (model is null || model.Type == ChartType.Unknown || (model.Series.Count == 0 && model.HierarchyRoots.Count == 0))
         {
-            DrawChartPlaceholder(canvas, rect, options, "Chart");
+            DrawChartPlaceholder(canvas, rect, options, GetChartPlaceholderLabel(chart));
             return;
         }
 
@@ -162,6 +162,10 @@ public sealed partial class SkiaDocumentRenderer
             case ChartType.Bubble:
                 DrawBubbleChart(canvas, plotRect, model, horizontalAxis, verticalAxis, options);
                 break;
+            case ChartType.Unknown:
+                DrawChartPlaceholder(canvas, rect, options, GetChartPlaceholderLabel(chart));
+                break;
+            case ChartType.Bar:
             default:
                 DrawBarChart(canvas, plotRect, model, horizontalAxis, verticalAxis, options);
                 break;
@@ -186,6 +190,27 @@ public sealed partial class SkiaDocumentRenderer
 
         var textY = rect.MidY + textPaint.TextSize * 0.35f;
         canvas.DrawText(label, rect.MidX, textY, textPaint);
+    }
+
+    /// <summary>
+    /// 未知/未支持图表类型的占位标签：包含原始图表类型元素名，提示仅保留且不可编辑。
+    /// </summary>
+    internal static string GetChartPlaceholderLabel(ChartInline chart)
+    {
+        var model = chart.Model;
+        if (model is null)
+        {
+            return "Chart";
+        }
+
+        if (model.Type == ChartType.Unknown)
+        {
+            return string.IsNullOrWhiteSpace(model.UnsupportedElementName)
+                ? "Unsupported Chart"
+                : $"Unsupported Chart: {model.UnsupportedElementName}";
+        }
+
+        return "Chart";
     }
 
     private static void DrawBarChart(

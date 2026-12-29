@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using SkiaSharp;
 using Svg.Skia;
@@ -139,11 +140,25 @@ public sealed partial class SkiaDocumentRenderer
         canvas.DrawRect(rect, fillPaint);
         canvas.DrawRect(rect, borderPaint);
 
-        var label = GetPlaceholderLabel(image.Image);
-
         textPaint.TextSize = MathF.Max(8f, MathF.Min(14f, image.Height / 4f));
-        var textY = rect.MidY + textPaint.TextSize * 0.35f;
-        canvas.DrawText(label, rect.MidX, textY, textPaint);
+        var maxWidth = MathF.Max(4f, rect.Width - 8f);
+        var lines = new List<string>();
+        foreach (var rawLine in GetPlaceholderLines(image.Image))
+        {
+            lines.AddRange(WrapText(rawLine, maxWidth, textPaint));
+        }
+
+        if (lines.Count == 0)
+        {
+            return;
+        }
+
+        var lineHeight = textPaint.TextSize * 1.25f;
+        var startY = rect.MidY - (lines.Count - 1) * lineHeight * 0.5f + textPaint.TextSize * 0.35f;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            canvas.DrawText(lines[i], rect.MidX, startY + i * lineHeight, textPaint);
+        }
     }
 
     private void DrawImageShadow(
@@ -466,32 +481,43 @@ public sealed partial class SkiaDocumentRenderer
         return lines;
     }
 
-    private static string GetPlaceholderLabel(ImageInline inline)
+    /// <summary>
+    /// 构建图片/OLE 占位文本行。嵌入对象没有预览图时显示类型与尺寸，绝不执行嵌入载荷。
+    /// </summary>
+    internal static IReadOnlyList<string> GetPlaceholderLines(ImageInline inline)
     {
         var embedded = inline.EmbeddedObject;
         if (embedded is not null)
         {
-            return string.IsNullOrWhiteSpace(embedded.ProgId) ? "Embedded Object" : embedded.ProgId;
+            var type = !string.IsNullOrWhiteSpace(embedded.ProgId)
+                ? embedded.ProgId!
+                : !string.IsNullOrWhiteSpace(embedded.ContentType)
+                    ? embedded.ContentType!
+                    : "Embedded Object";
+            var width = MathF.Max(0f, inline.Width);
+            var height = MathF.Max(0f, inline.Height);
+            var size = string.Create(CultureInfo.InvariantCulture, $"{width:0.#} × {height:0.#}");
+            return new[] { type, size };
         }
 
         var contentType = inline.ContentType ?? string.Empty;
         if (inline.Diagram is not null || contentType.Contains("diagram", StringComparison.OrdinalIgnoreCase))
         {
-            return "SmartArt";
+            return new[] { "SmartArt" };
         }
 
         if (contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
         {
-            return "Image";
+            return new[] { "Image" };
         }
 
         if (contentType.Contains("ole", StringComparison.OrdinalIgnoreCase)
             || contentType.Contains("object", StringComparison.OrdinalIgnoreCase))
         {
-            return "OLE Object";
+            return new[] { "OLE Object" };
         }
 
-        return "Object";
+        return new[] { "Object" };
     }
 
     private bool TryDrawSvg(SKCanvas canvas, LayoutImage image, SKRect dest, RenderOptions options, SKPaint? imagePaint)

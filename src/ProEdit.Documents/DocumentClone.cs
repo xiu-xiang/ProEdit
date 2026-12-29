@@ -521,10 +521,16 @@ public static class DocumentClone
 
     private static ChartInline CloneChartInline(ChartInline source)
     {
-        return new ChartInline(source.Width, source.Height, CloneChartModel(source.Model), CloneBytes(source.PartData))
+        var clone = new ChartInline(source.Width, source.Height, CloneChartModel(source.Model), CloneBytes(source.PartData))
         {
             Name = source.Name
         };
+        foreach (var relatedPart in source.RelatedParts)
+        {
+            clone.RelatedParts.Add(relatedPart.Clone());
+        }
+
+        return clone;
     }
 
     private static TextBuffer CloneTextBuffer(TextBuffer source)
@@ -716,7 +722,8 @@ public static class DocumentClone
             ChartAreaStyle = CloneChartStyle(source.ChartAreaStyle),
             PlotAreaStyle = CloneChartStyle(source.PlotAreaStyle),
             Legend = CloneChartLegend(source.Legend),
-            DataLabels = CloneChartDataLabels(source.DataLabels)
+            DataLabels = CloneChartDataLabels(source.DataLabels),
+            UnsupportedElementName = source.UnsupportedElementName
         };
 
         foreach (var axis in source.Axes)

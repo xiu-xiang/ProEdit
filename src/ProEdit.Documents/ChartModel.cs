@@ -20,6 +20,8 @@ public sealed class ChartModel
     public List<ChartAxis> Axes { get; } = new List<ChartAxis>();
     public List<ChartSeries> Series { get; } = new List<ChartSeries>();
     public List<ChartHierarchyNode> HierarchyRoots { get; } = new List<ChartHierarchyNode>();
+    /// <summary>未支持图表类型的原始元素名（如 surface3DChart），仅用于占位提示与只读判定。</summary>
+    public string? UnsupportedElementName { get; set; }
 }
 
 public sealed class ChartSeries
