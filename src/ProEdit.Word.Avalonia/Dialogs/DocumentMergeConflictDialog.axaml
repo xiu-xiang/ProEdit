@@ -1,0 +1,68 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:ProEdit.Word.Avalonia"
+        x:Class="ProEdit.Word.Avalonia.DocumentMergeConflictDialog"
+        x:DataType="local:DocumentMergeConflictDialogViewModel"
+        Width="760"
+        Height="620"
+        MinWidth="520"
+        MinHeight="360"
+        WindowStartupLocation="CenterOwner"
+        Title="合并文档冲突">
+  <DockPanel Margin="12">
+    <StackPanel DockPanel.Dock="Top"
+                Orientation="Horizontal"
+                Spacing="8"
+                Margin="0,0,0,8">
+      <TextBlock Text="请逐条选择冲突解决方式："
+                 VerticalAlignment="Center" />
+      <Button Content="全部采用本地"
+              Command="{Binding SelectAllLocalCommand}" />
+      <Button Content="全部采用对方"
+              Command="{Binding SelectAllRemoteCommand}" />
+    </StackPanel>
+    <StackPanel DockPanel.Dock="Bottom"
+                Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="8"
+                Margin="0,8,0,0">
+      <Button Content="确定"
+              MinWidth="80"
+              Command="{Binding ConfirmCommand}" />
+      <Button Content="取消"
+              MinWidth="80"
+              Command="{Binding CancelCommand}" />
+    </StackPanel>
+    <ListBox ItemsSource="{Binding Conflicts}">
+      <ListBox.ItemTemplate>
+        <DataTemplate x:DataType="local:DocumentMergeConflictChoiceViewModel">
+          <StackPanel Spacing="4"
+                      Margin="4">
+            <TextBlock Text="{Binding Header}"
+                       FontWeight="Bold" />
+            <TextBlock Text="{Binding Description}"
+                       TextWrapping="Wrap" />
+            <TextBlock Text="{Binding BaselineLine}"
+                       TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LocalLine}"
+                       TextWrapping="Wrap" />
+            <TextBlock Text="{Binding RemoteLine}"
+                       TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal"
+                        Spacing="8">
+              <TextBlock Text="{Binding ResolutionText}"
+                         VerticalAlignment="Center"
+                         MinWidth="110" />
+              <Button Content="采用本地"
+                      Command="{Binding ChooseLocalCommand}" />
+              <Button Content="采用对方"
+                      Command="{Binding ChooseRemoteCommand}" />
+              <Button Content="保留双方"
+                      Command="{Binding ChooseKeepBothCommand}" />
+            </StackPanel>
+          </StackPanel>
+        </DataTemplate>
+      </ListBox.ItemTemplate>
+    </ListBox>
+  </DockPanel>
+</Window>

@@ -2,6 +2,7 @@
 using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Primitives;
+using ProEdit.Word.Editor.Comparison;
 
 namespace ProEdit.Word.Editor.Editing;
 
@@ -10,7 +11,18 @@ public sealed class EditorReviewCommandMap
     private readonly EditorCommandRouterAdapter _router;
     private readonly IEditorMutableSession _session;
     private readonly EditorServices _services;
+    private readonly DocumentComparisonService _comparisonService = new();
+    private readonly DocumentMergeService _mergeService = new();
     private int _commentCounter;
+
+    /// <summary>最近一次通过“比较文档”命令生成的结果，供宿主读取结果文档与诊断。</summary>
+    public DocumentComparisonResult? LastComparisonResult { get; private set; }
+
+    /// <summary>最近一次通过“合并文档”命令生成的合并结果。</summary>
+    public DocumentMergeResult? LastMergeResult { get; private set; }
+
+    /// <summary>最近一次限制编辑授权拒绝原因；成功或重置时为空。</summary>
+    public string LastProtectionDenial { get; private set; } = string.Empty;
 
     public EditorReviewCommandMap(EditorCommandRouterAdapter router, IEditorMutableSession session, EditorServices services)
     {
@@ -54,10 +66,10 @@ public sealed class EditorReviewCommandMap
         _router.RegisterAction(EditorReviewCommandIds.Changes.PreviousChange, (_, __) => NavigateRevision(-1), (context, _) => HasRevisions(context));
         _router.RegisterAction(EditorReviewCommandIds.Changes.NextChange, (_, __) => NavigateRevision(1), (context, _) => HasRevisions(context));
 
-        _router.RegisterAction(EditorReviewCommandIds.Compare.CompareDocuments, (_, __) => ShowNotImplemented("Compare Documents", "Document comparison is not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
-        _router.RegisterAction(EditorReviewCommandIds.Compare.Combine, (_, __) => ShowNotImplemented("Combine Documents", "Document combine is not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Compare.CompareDocuments, (_, payload) => CompareDocuments(payload), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Compare.Combine, (_, payload) => CombineDocuments(payload), (context, _) => HasParagraphs(context), isUndoable: false);
 
-        _router.RegisterAction(EditorReviewCommandIds.Protect.RestrictEditing, (_, __) => ShowNotImplemented("Restrict Editing", "Restrict editing is not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Protect.RestrictEditing, (_, payload) => RestrictEditing(payload), (context, _) => HasParagraphs(context), isUndoable: false);
     }
 
     private bool HasParagraphs(RibbonContextSnapshot? context)
@@ -171,6 +183,148 @@ public sealed class EditorReviewCommandMap
         }
 
         return false;
+    }
+
+    private void CompareDocuments(object? payload)
+    {
+        if (payload is DocumentComparisonRequest request)
+        {
+            LastComparisonResult = _comparisonService.Compare(request.Source, request.Target, request.Options);
+            return;
+        }
+
+        if (payload is Document target)
+        {
+            LastComparisonResult = _comparisonService.Compare(_session.Document, target);
+            return;
+        }
+
+        if (_services.TryGet<IReviewComparisonDialogService>(out var comparisonDialog))
+        {
+            _ = comparisonDialog.CompareDocumentsAsync(_session.Document);
+            return;
+        }
+
+        ShowNotImplemented("Compare Documents", "Provide a DocumentComparisonRequest payload to compare two documents.");
+    }
+
+    private void CombineDocuments(object? payload)
+    {
+        if (payload is DocumentMergeRequest mergeRequest)
+        {
+            LastMergeResult = _mergeService.Merge(mergeRequest);
+            return;
+        }
+
+        if (_services.TryGet<IReviewComparisonDialogService>(out var comparisonDialog))
+        {
+            _ = comparisonDialog.CombineDocumentsAsync(_session.Document);
+            return;
+        }
+
+        ShowNotImplemented("Combine Documents", "Provide a DocumentMergeRequest payload to combine documents.");
+    }
+
+    private void RestrictEditing(object? payload)
+    {
+        if (payload is RestrictEditingRequest request)
+        {
+            ApplyRestrictEditing(request);
+            return;
+        }
+
+        if (_services.TryGet<IRestrictEditingDialogService>(out var dialog))
+        {
+            _ = ApplyRestrictEditingDialogAsync(dialog);
+            return;
+        }
+
+        ShowNotImplemented("Restrict Editing", "Provide a RestrictEditingRequest payload to restrict editing.");
+    }
+
+    private async ValueTask ApplyRestrictEditingDialogAsync(IRestrictEditingDialogService dialog)
+    {
+        var request = await dialog.RequestRestrictEditingAsync(_session.Document);
+        if (request is not null)
+        {
+            ApplyRestrictEditing(request);
+        }
+    }
+
+    private void ApplyRestrictEditing(RestrictEditingRequest request)
+    {
+        var gate = _services.TryGet<EditAuthorizationGate>(out var authorizationGate) ? authorizationGate : null;
+        var authorization = gate?.AuthorizeExplicit(new EditAuthorizationRequest(
+            _session.Document,
+            EditOperationKind.ProtectionChange,
+            gate?.PrincipalProvider?.CurrentPrincipal,
+            password: request.Password)) ?? EditAuthorizationResult.Allow;
+        if (!authorization.Allowed)
+        {
+            LastProtectionDenial = authorization.Reason;
+            ShowNotImplemented("限制编辑", authorization.Reason);
+            return;
+        }
+
+        if (request.Mode != EditProtectionMode.None
+            && !string.IsNullOrEmpty(request.Password)
+            && !_services.TryGet<IEditProtectionCredentialService>(out _))
+        {
+            const string unsupported = "当前宿主未提供密码凭据服务，无法设置保护密码。";
+            LastProtectionDenial = unsupported;
+            ShowNotImplemented("限制编辑", unsupported);
+            return;
+        }
+
+        LastProtectionDenial = string.Empty;
+        var protection = _session.Document.Protection;
+        if (request.Mode == EditProtectionMode.None)
+        {
+            protection.EditMode = null;
+            protection.Enforcement = null;
+            protection.Formatting = null;
+            protection.CryptProviderType = null;
+            protection.CryptAlgorithmClass = null;
+            protection.CryptAlgorithmType = null;
+            protection.CryptAlgorithmSid = null;
+            protection.CryptSpinCount = null;
+            protection.Hash = null;
+            protection.Salt = null;
+        }
+        else
+        {
+            protection.EditMode = EditProtectionModeMapper.ToOpenXmlValue(request.Mode);
+            protection.Enforcement = request.Enforce;
+            protection.Formatting = false;
+            if (!string.IsNullOrEmpty(request.Password)
+                && _services.TryGet<IEditProtectionCredentialService>(out var credentialService))
+            {
+                credentialService.ApplyPassword(request.Password, protection);
+            }
+
+            if (request.Mode == EditProtectionMode.TrackedChanges && request.Enforce)
+            {
+                _session.Document.TrackChangesEnabled = true;
+            }
+        }
+
+        if (request.ReplaceEditableRanges)
+        {
+            _session.Document.EditableRanges.Clear();
+        }
+
+        if (request.EditableRanges is not null)
+        {
+            foreach (var range in request.EditableRanges)
+            {
+                _session.Document.EditableRanges[range.Id] = range.Clone();
+            }
+        }
+
+        if (_services.TryGet<IEditorDocumentState>(out var state))
+        {
+            state.MarkDirty();
+        }
     }
 
     private void ShowNotImplemented(string title, string message)
@@ -1074,6 +1228,7 @@ public sealed class EditorReviewCommandMap
                 }
 
                 run.Style = snapshot.Style?.Clone();
+                run.StyleId = snapshot.StyleId;
                 break;
             }
         }
@@ -1094,12 +1249,39 @@ public sealed class EditorReviewCommandMap
 
     private void ApplyBlockRevision(BlockRevisionSpan span, bool accept)
     {
-        var removeBlocks = ShouldRemoveContent(span.Kind, accept);
         var blocks = _session.Document.Blocks;
+        if (span.Kind == RevisionKind.ParagraphChange)
+        {
+            if (!accept)
+            {
+                RestoreParagraphSnapshots(span);
+            }
+
+            RemoveBlockRevisionMarkers(blocks, span.StartBlockIndex, span.EndBlockIndex, span.Kind, span.RevisionId);
+            return;
+        }
+
+        if (span.Kind == RevisionKind.SectionChange)
+        {
+            if (!accept)
+            {
+                RestoreSectionSnapshots(span);
+            }
+
+            RemoveBlockRevisionMarkers(blocks, span.StartBlockIndex, span.EndBlockIndex, span.Kind, span.RevisionId);
+            return;
+        }
+
+        var removeBlocks = ShouldRemoveContent(span.Kind, accept);
         var affectedCommentIds = new HashSet<int>();
+        var sectionIndices = new List<int>();
         for (var i = span.StartBlockIndex; i <= span.EndBlockIndex && i < blocks.Count; i++)
         {
             CollectCommentMarkerIds(blocks[i], affectedCommentIds);
+            if (blocks[i] is SectionBreakBlock sectionBreak && sectionBreak.SectionIndex.HasValue)
+            {
+                sectionIndices.Add(sectionBreak.SectionIndex.Value);
+            }
         }
 
         for (var i = span.EndBlockIndex; i >= span.StartBlockIndex; i--)
@@ -1121,6 +1303,157 @@ public sealed class EditorReviewCommandMap
         {
             // 被删除块中的批注随内容消失，清理已无正文标记的线程。
             DocumentEditHelpers.RemoveOrphanCommentThreads(_session.Document, affectedCommentIds);
+            if (sectionIndices.Count > 0)
+            {
+                RemoveSectionsAndRenumber(sectionIndices);
+            }
+        }
+    }
+
+    private static void RemoveBlockRevisionMarkers(
+        List<Block> blocks,
+        int startIndex,
+        int endIndex,
+        RevisionKind kind,
+        int? id)
+    {
+        for (var i = Math.Min(endIndex, blocks.Count - 1); i >= Math.Max(0, startIndex); i--)
+        {
+            var block = blocks[i];
+            if (block is RevisionStartBlock start && RevisionMatches(start.Revision, kind, id))
+            {
+                blocks.RemoveAt(i);
+            }
+            else if (block is RevisionEndBlock end && end.Kind == kind && end.Id == id)
+            {
+                blocks.RemoveAt(i);
+            }
+        }
+    }
+
+    private void RestoreParagraphSnapshots(BlockRevisionSpan span)
+    {
+        var revision = span.Revision;
+        if (revision.ParagraphSnapshots.Count == 0)
+        {
+            return;
+        }
+
+        var snapshotIndex = 0;
+        var blocks = _session.Document.Blocks;
+        for (var i = Math.Max(0, span.StartBlockIndex); i <= span.EndBlockIndex && i < blocks.Count; i++)
+        {
+            if (blocks[i] is not ParagraphBlock paragraph || snapshotIndex >= revision.ParagraphSnapshots.Count)
+            {
+                continue;
+            }
+
+            var snapshot = revision.ParagraphSnapshots[snapshotIndex++];
+            paragraph.StyleId = snapshot.StyleId;
+            paragraph.ListInfo = snapshot.ListInfo?.Clone();
+            if (snapshot.Properties is not null)
+            {
+                DocumentClone.CopyParagraphProperties(snapshot.Properties, paragraph.Properties);
+            }
+        }
+    }
+
+    private void RestoreSectionSnapshots(BlockRevisionSpan span)
+    {
+        var revision = span.Revision;
+        var blocks = _session.Document.Blocks;
+        foreach (var snapshot in revision.SectionSnapshots)
+        {
+            if (snapshot.Properties is not null
+                && snapshot.SectionIndex >= 0
+                && snapshot.SectionIndex < _session.Document.Sections.Count)
+            {
+                DocumentClone.CopySectionProperties(
+                    snapshot.Properties,
+                    _session.Document.Sections[snapshot.SectionIndex].Properties);
+            }
+
+            if (!snapshot.BreakSectionIndex.HasValue)
+            {
+                continue;
+            }
+
+            for (var i = Math.Max(0, span.StartBlockIndex); i <= span.EndBlockIndex && i < blocks.Count; i++)
+            {
+                if (blocks[i] is not SectionBreakBlock sectionBreak
+                    || sectionBreak.SectionIndex != snapshot.BreakSectionIndex)
+                {
+                    continue;
+                }
+
+                if (snapshot.BreakType.HasValue)
+                {
+                    sectionBreak.BreakType = snapshot.BreakType.Value;
+                }
+
+                if (snapshot.BreakProperties is not null)
+                {
+                    sectionBreak.Properties = snapshot.BreakProperties.Clone();
+                }
+            }
+        }
+    }
+
+    private void RemoveSectionsAndRenumber(List<int> sectionIndices)
+    {
+        var sections = _session.Document.Sections;
+        sectionIndices.Sort();
+        for (var index = sectionIndices.Count - 1; index >= 0; index--)
+        {
+            var sectionIndex = sectionIndices[index];
+            if (index < sectionIndices.Count - 1 && sectionIndices[index] == sectionIndices[index + 1])
+            {
+                continue;
+            }
+
+            if (sectionIndex <= 0 || sectionIndex >= sections.Count)
+            {
+                continue;
+            }
+
+            sections.RemoveAt(sectionIndex);
+            RenumberSectionBreakIndices(_session.Document.Blocks, sectionIndex);
+        }
+
+        if (sections.Count == 0)
+        {
+            sections.Add(new DocumentSection(
+                _session.Document.SectionProperties,
+                _session.Document.Header,
+                _session.Document.Footer,
+                _session.Document.FirstHeader,
+                _session.Document.FirstFooter,
+                _session.Document.EvenHeader,
+                _session.Document.EvenFooter));
+        }
+    }
+
+    private static void RenumberSectionBreakIndices(IReadOnlyList<Block> blocks, int removedIndex)
+    {
+        foreach (var block in blocks)
+        {
+            switch (block)
+            {
+                case SectionBreakBlock sectionBreak
+                    when sectionBreak.SectionIndex.HasValue && sectionBreak.SectionIndex.Value > removedIndex:
+                    sectionBreak.SectionIndex = sectionBreak.SectionIndex.Value - 1;
+                    break;
+                case TableBlock table:
+                    foreach (var row in table.Rows)
+                    {
+                        foreach (var cell in row.Cells)
+                        {
+                            RenumberSectionBreakIndices(cell.Blocks, removedIndex);
+                        }
+                    }
+
+                    break;
+            }
         }
     }
 
@@ -1168,7 +1501,7 @@ public sealed class EditorReviewCommandMap
 
     private static bool ShouldRemoveContent(RevisionKind kind, bool accept)
     {
-        if (kind == RevisionKind.FormatChange)
+        if (kind is RevisionKind.FormatChange or RevisionKind.ParagraphChange or RevisionKind.SectionChange)
         {
             return false;
         }

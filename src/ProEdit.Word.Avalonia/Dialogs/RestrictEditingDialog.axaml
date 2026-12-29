@@ -1,0 +1,43 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:ProEdit.Word.Avalonia"
+        x:Class="ProEdit.Word.Avalonia.RestrictEditingDialog"
+        x:DataType="local:RestrictEditingDialogViewModel"
+        Width="440"
+        Height="260"
+        MinWidth="360"
+        MinHeight="220"
+        WindowStartupLocation="CenterOwner"
+        Title="限制编辑">
+  <Grid RowDefinitions="Auto,Auto,Auto,*,Auto"
+        RowSpacing="10"
+        Margin="12">
+    <TextBlock Text="选择编辑限制：" />
+    <ComboBox Grid.Row="1"
+              ItemsSource="{Binding ModeOptions}"
+              SelectedIndex="{Binding SelectedModeIndex}"
+              HorizontalAlignment="Stretch" />
+    <StackPanel Grid.Row="2"
+                Spacing="4">
+      <TextBlock Text="密码（留空表示无密码保护；修改保护时需输入原密码）：" />
+      <TextBox Text="{Binding Password, Mode=TwoWay}"
+               PasswordChar="*"
+               PlaceholderText="可选" />
+    </StackPanel>
+    <TextBlock Grid.Row="3"
+               Text="{Binding Note}"
+               TextWrapping="Wrap"
+               VerticalAlignment="Top" />
+    <StackPanel Grid.Row="4"
+                Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="8">
+      <Button Content="确定"
+              MinWidth="80"
+              Command="{Binding ConfirmCommand}" />
+      <Button Content="取消"
+              MinWidth="80"
+              Command="{Binding CancelCommand}" />
+    </StackPanel>
+  </Grid>
+</Window>

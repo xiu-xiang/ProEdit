@@ -226,6 +226,14 @@ public sealed class DocxExporter
             {
                 case RevisionStartBlock revisionStart:
                 {
+                    if (revisionStart.Revision.Kind is RevisionKind.ParagraphChange or RevisionKind.SectionChange)
+                    {
+                        // 段落/分节格式修订暂无 pPrChange/sectPrChange 写回，按当前格式导出为普通内容。
+                        containerStack.Push(currentContainer);
+                        index++;
+                        continue;
+                    }
+
                     var revisionElement = BuildBlockRevisionElement(revisionStart.Revision);
                     currentContainer.AppendChild(revisionElement);
                     containerStack.Push(currentContainer);
@@ -293,7 +301,8 @@ public sealed class DocxExporter
                         embeddedObjectWriter,
                         altChunkWriter,
                         placeholderWriter,
-                        document.Fonts));
+                        document.Fonts,
+                        CountParagraphsBefore(blocks, index)));
                     index++;
                     break;
                 case TableBlock table:
@@ -2249,7 +2258,8 @@ public sealed class DocxExporter
         EmbeddedObjectWriter embeddedObjectWriter,
         AltChunkWriter altChunkWriter,
         ContentControlPlaceholderWriter? placeholderWriter,
-        DocumentFonts fonts)
+        DocumentFonts fonts,
+        int bodyParagraphIndex = -1)
     {
         var paragraph = new Paragraph();
 
@@ -2278,7 +2288,7 @@ public sealed class DocxExporter
             paragraph.ParagraphProperties = props;
         }
 
-        AppendRuns(paragraph, paragraphBlock, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts);
+        AppendRuns(paragraph, paragraphBlock, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts, bodyParagraphIndex);
         AppendFloatingObjects(paragraph, paragraphBlock, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts);
         return paragraph;
     }
@@ -2821,6 +2831,14 @@ public sealed class DocxExporter
             {
                 case RevisionStartBlock revisionStart:
                 {
+                    if (revisionStart.Revision.Kind is RevisionKind.ParagraphChange or RevisionKind.SectionChange)
+                    {
+                        // 段落/分节格式修订暂无 pPrChange/sectPrChange 写回，按当前格式导出为普通内容。
+                        containerStack.Push(currentContainer);
+                        index++;
+                        continue;
+                    }
+
                     var revisionElement = BuildBlockRevisionElement(revisionStart.Revision);
                     currentContainer.AppendChild(revisionElement);
                     containerStack.Push(currentContainer);
@@ -2888,7 +2906,8 @@ public sealed class DocxExporter
                         embeddedObjectWriter,
                         altChunkWriter,
                         placeholderWriter,
-                        fonts));
+                        fonts,
+                        CountParagraphsBefore(blocks, index)));
                     index++;
                     break;
                 case TableBlock table:
@@ -3698,15 +3717,181 @@ public sealed class DocxExporter
         EmbeddedObjectWriter embeddedObjectWriter,
         AltChunkWriter altChunkWriter,
         ContentControlPlaceholderWriter? placeholderWriter,
-        DocumentFonts fonts)
+        DocumentFonts fonts,
+        int bodyParagraphIndex = -1)
     {
         if (block.Inlines.Count == 0)
         {
             AppendTextRuns(paragraph, block.Text ?? string.Empty, null, null, fonts);
+        }
+        else
+        {
+            AppendInlineSequence(paragraph, block.Inlines, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts);
+        }
+
+        AppendEditableRangeMarkers(paragraph, document, bodyParagraphIndex);
+    }
+
+    private static int CountParagraphsBefore(IReadOnlyList<Block> blocks, int index)
+    {
+        var count = 0;
+        for (var i = 0; i < index; i++)
+        {
+            if (blocks[i] is ParagraphBlock)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private static void AppendEditableRangeMarkers(Paragraph paragraph, ProEditDocument document, int paragraphIndex)
+    {
+        if (paragraphIndex < 0 || document.EditableRanges.Count == 0)
+        {
             return;
         }
 
-        AppendInlineSequence(paragraph, block.Inlines, document, spacingResolver, numberingContext, imageWriter, chartWriter, hyperlinkWriter, embeddedObjectWriter, altChunkWriter, placeholderWriter, fonts);
+        var markers = new List<(int Offset, int Order, OpenXmlElement Element)>();
+        foreach (var range in document.EditableRanges.Values)
+        {
+            if (!range.IsEnabled)
+            {
+                continue;
+            }
+
+            if (range.StartParagraphIndex == paragraphIndex)
+            {
+                markers.Add((Math.Max(0, range.StartOffset), 0, BuildPermissionStart(range)));
+            }
+
+            if (range.EndParagraphIndex == paragraphIndex)
+            {
+                markers.Add((Math.Max(0, range.EndOffset), 1, BuildPermissionEnd(range.Id)));
+            }
+        }
+
+        markers.Sort(static (left, right) =>
+        {
+            var byOffset = left.Offset.CompareTo(right.Offset);
+            return byOffset != 0 ? byOffset : left.Order.CompareTo(right.Order);
+        });
+
+        foreach (var marker in markers)
+        {
+            InsertPermissionMarker(paragraph, marker.Offset, marker.Element);
+        }
+    }
+
+    private static OpenXmlUnknownElement BuildPermissionStart(EditableRange range)
+    {
+        var element = new OpenXmlUnknownElement("w", "permStart", WordprocessingNamespace);
+        element.SetAttribute(new OpenXmlAttribute("w", "id", WordprocessingNamespace, range.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        if (!string.IsNullOrWhiteSpace(range.EditorGroup))
+        {
+            element.SetAttribute(new OpenXmlAttribute("w", "edGrp", WordprocessingNamespace, range.EditorGroup));
+        }
+
+        if (!string.IsNullOrWhiteSpace(range.Editor))
+        {
+            element.SetAttribute(new OpenXmlAttribute("w", "ed", WordprocessingNamespace, range.Editor));
+        }
+
+        return element;
+    }
+
+    private static OpenXmlUnknownElement BuildPermissionEnd(int id)
+    {
+        var element = new OpenXmlUnknownElement("w", "permEnd", WordprocessingNamespace);
+        element.SetAttribute(new OpenXmlAttribute("w", "id", WordprocessingNamespace, id.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        return element;
+    }
+
+    private static void InsertPermissionMarker(Paragraph paragraph, int targetOffset, OpenXmlElement marker)
+    {
+        var offset = 0;
+        for (var i = 0; i < paragraph.ChildElements.Count; i++)
+        {
+            var child = paragraph.ChildElements[i];
+            var length = CountTextCharacters(child);
+            if (offset == targetOffset)
+            {
+                paragraph.InsertAt(marker, i);
+                return;
+            }
+
+            if (length > 0 && offset < targetOffset && targetOffset < offset + length
+                && TrySplitRunAt(child, targetOffset - offset, marker, paragraph, i))
+            {
+                return;
+            }
+
+            offset += length;
+        }
+
+        paragraph.AppendChild(marker);
+    }
+
+    private static bool TrySplitRunAt(
+        OpenXmlElement child,
+        int localOffset,
+        OpenXmlElement marker,
+        Paragraph paragraph,
+        int childIndex)
+    {
+        if (child is not DocumentFormat.OpenXml.Wordprocessing.Run run)
+        {
+            return false;
+        }
+
+        var text = run.GetFirstChild<DocumentFormat.OpenXml.Wordprocessing.Text>();
+        if (text is null
+            || run.ChildElements.Count != (run.RunProperties is null ? 1 : 2)
+            || string.IsNullOrEmpty(text.Text)
+            || localOffset <= 0
+            || localOffset >= text.Text.Length)
+        {
+            return false;
+        }
+
+        var leftText = text.Text[..localOffset];
+        var rightText = text.Text[localOffset..];
+        var rightRun = new DocumentFormat.OpenXml.Wordprocessing.Run();
+        if (run.RunProperties is not null)
+        {
+            rightRun.AppendChild(run.RunProperties.CloneNode(true));
+        }
+
+        rightRun.AppendChild(CreateTextElement(rightText));
+        text.Text = leftText;
+        text.Space = leftText.StartsWith(' ') || leftText.EndsWith(' ')
+            ? SpaceProcessingModeValues.Preserve
+            : null;
+        paragraph.InsertAt(marker, childIndex + 1);
+        paragraph.InsertAt(rightRun, childIndex + 2);
+        return true;
+    }
+
+    private static DocumentFormat.OpenXml.Wordprocessing.Text CreateTextElement(string value)
+    {
+        return new DocumentFormat.OpenXml.Wordprocessing.Text(value)
+        {
+            Space = value.StartsWith(' ') || value.EndsWith(' ')
+                ? SpaceProcessingModeValues.Preserve
+                : null
+        };
+    }
+
+    private static int CountTextCharacters(OpenXmlElement element)
+    {
+        var count = 0;
+        foreach (var text in element.Descendants<DocumentFormat.OpenXml.Wordprocessing.Text>())
+        {
+            count += text.Text?.Length ?? 0;
+        }
+
+        return count;
     }
 
     private static void AppendFloatingObjects(

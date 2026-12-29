@@ -3806,6 +3806,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
             RevisionKind.MoveFrom => "Moved From",
             RevisionKind.MoveTo => "Moved To",
             RevisionKind.FormatChange => "Formatted",
+            RevisionKind.ParagraphChange => "Paragraph Formatted",
+            RevisionKind.SectionChange => "Section Changed",
             _ => "Revision"
         };
 

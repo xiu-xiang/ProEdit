@@ -9,7 +9,11 @@ public enum RevisionKind
     Delete,
     MoveFrom,
     MoveTo,
-    FormatChange
+    FormatChange,
+    /// <summary>段落级格式修订：拒绝时恢复段落属性、样式与列表信息。</summary>
+    ParagraphChange,
+    /// <summary>分节修订：拒绝时恢复分节属性与分节符设置。</summary>
+    SectionChange
 }
 
 public sealed class RevisionFormatSnapshot
@@ -17,6 +21,7 @@ public sealed class RevisionFormatSnapshot
     public int StartOffset { get; set; }
     public int Length { get; set; }
     public TextStyleProperties? Style { get; set; }
+    public string? StyleId { get; set; }
 
     public RevisionFormatSnapshot Clone()
     {
@@ -24,7 +29,48 @@ public sealed class RevisionFormatSnapshot
         {
             StartOffset = StartOffset,
             Length = Length,
-            Style = Style?.Clone()
+            Style = Style?.Clone(),
+            StyleId = StyleId
+        };
+    }
+}
+
+/// <summary>段落格式修订被拒绝时用于恢复的原段落格式。</summary>
+public sealed class RevisionParagraphSnapshot
+{
+    public string? StyleId { get; set; }
+    public ParagraphProperties? Properties { get; set; }
+    public ListInfo? ListInfo { get; set; }
+
+    public RevisionParagraphSnapshot Clone()
+    {
+        return new RevisionParagraphSnapshot
+        {
+            StyleId = StyleId,
+            Properties = Properties is null ? null : DocumentClone.CloneParagraphProperties(Properties),
+            ListInfo = ListInfo?.Clone()
+        };
+    }
+}
+
+/// <summary>分节修订被拒绝时用于恢复的原分节设置。</summary>
+public sealed class RevisionSectionSnapshot
+{
+    public int SectionIndex { get; set; }
+    public SectionProperties? Properties { get; set; }
+    public int? BreakSectionIndex { get; set; }
+    public SectionBreakType? BreakType { get; set; }
+    public SectionProperties? BreakProperties { get; set; }
+
+    public RevisionSectionSnapshot Clone()
+    {
+        return new RevisionSectionSnapshot
+        {
+            SectionIndex = SectionIndex,
+            Properties = Properties?.Clone(),
+            BreakSectionIndex = BreakSectionIndex,
+            BreakType = BreakType,
+            BreakProperties = BreakProperties?.Clone()
         };
     }
 }
@@ -38,6 +84,10 @@ public sealed class RevisionInfo
     public string? Name { get; set; }
     /// <summary>格式修订被拒绝时用于恢复的原字符格式，按段内偏移记录。</summary>
     public List<RevisionFormatSnapshot> FormatSnapshots { get; } = new();
+    /// <summary>段落格式修订被拒绝时用于恢复的原段落设置。</summary>
+    public List<RevisionParagraphSnapshot> ParagraphSnapshots { get; } = new();
+    /// <summary>分节修订被拒绝时用于恢复的原分节设置。</summary>
+    public List<RevisionSectionSnapshot> SectionSnapshots { get; } = new();
 
     public RevisionInfo Clone()
     {
@@ -53,6 +103,16 @@ public sealed class RevisionInfo
         foreach (var snapshot in FormatSnapshots)
         {
             clone.FormatSnapshots.Add(snapshot.Clone());
+        }
+
+        foreach (var snapshot in ParagraphSnapshots)
+        {
+            clone.ParagraphSnapshots.Add(snapshot.Clone());
+        }
+
+        foreach (var snapshot in SectionSnapshots)
+        {
+            clone.SectionSnapshots.Add(snapshot.Clone());
         }
 
         return clone;

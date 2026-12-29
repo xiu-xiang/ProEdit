@@ -34,6 +34,39 @@ public static class EditorHomeServiceRegistry
         clipboardService ??= new EditorClipboardServiceAdapter(session);
         var formatPainter = new EditorFormatPainter(session, new EditorTextFormattingApplier(session, textNormalizer), formattingState);
         var undoRedoService = new EditorCommandHistory(session);
+        var principalProvider = services.TryGet<IEditPrincipalProvider>(out var hostPrincipalProvider)
+            ? hostPrincipalProvider
+            : new EnvironmentEditPrincipalProvider();
+        var credentialService = services.TryGet<IEditProtectionCredentialService>(out var hostCredentialService)
+            ? hostCredentialService
+            : new WordDocumentProtectionCredentialService();
+        var authorization = new DocumentEditAuthorization(principalProvider, credentialService);
+        var selectionRangeProvider = session is IEditSelectionRangeProvider sessionRangeProvider
+            ? sessionRangeProvider
+            : new SessionSelectionRangeProvider(session);
+        var operationClassifier = new WordEditOperationClassifier();
+        var authorizationGate = new EditAuthorizationGate
+        {
+            Authorization = authorization,
+            PrincipalProvider = principalProvider,
+            SelectionRangeProvider = selectionRangeProvider,
+            OperationNormalizer = static (mutSession, operation) =>
+            {
+                if (operation == EditOperationKind.TextEdit
+                    && mutSession.Document.Protection.IsEnforced
+                    && mutSession is IContentControlInteractionSession contentSession
+                    && contentSession.TryGetContentControlAtCaret(out _))
+                {
+                    return EditOperationKind.ContentControlFill;
+                }
+
+                return operation;
+            }
+        };
+        commands.Authorization = authorizationGate;
+        commands.OperationClassifier = operationClassifier;
+        undoRedoService.Authorization = authorizationGate;
+        undoRedoService.OperationClassifier = operationClassifier;
         var historySnapshotService = new EditorHistorySnapshotService(session, undoRedoService);
         // 传入文档状态，使查找替换查询可携带并校验 Revision，避免过期结果覆盖当前文档。
         var findReplaceService = new EditorFindReplaceService(session, undoRedoService);
@@ -43,7 +76,13 @@ public static class EditorHomeServiceRegistry
         vbaHost.SetRuntime(vbaRuntime);
         var macroEngine = new MacroEngine(session.Document, vbaRuntime: vbaRuntime);
         var formatProfileService = new EditorFormatProfileService();
-        var commandRouter = new EditorCommandRouterAdapter(commands, session, macroEngine, formatProfileService);
+        var commandRouter = new EditorCommandRouterAdapter(
+            commands,
+            session,
+            macroEngine,
+            formatProfileService,
+            authorizationGate,
+            operationClassifier);
         commands.History = undoRedoService;
         if (executionObserver is not null)
         {
@@ -89,6 +128,7 @@ public static class EditorHomeServiceRegistry
         {
             // 正文与子故事各自注册，宿主在当前活动故事中取得变换。
             services.Register<IEditorPositionMapSource>(positionMaps);
+            services.Register(new EditableRangeAnchorUpdater(session.Document, positionMaps));
         }
         services.Register<IFindReplaceService>(findReplaceService);
         // 插入图片前统一做格式与像素预算检查，避免损坏或超大媒体进入模型。
@@ -115,6 +155,20 @@ public static class EditorHomeServiceRegistry
         services.Register<IEditorCommandRouter>(commandRouter);
         services.Register<IRibbonContextSnapshotProvider>(ribbonSnapshotProvider);
         services.Register<IEditorFormatProfileService>(formatProfileService);
+        if (!services.TryGet<IEditPrincipalProvider>(out _))
+        {
+            services.Register<IEditPrincipalProvider>(principalProvider);
+        }
+
+        if (!services.TryGet<IEditProtectionCredentialService>(out _))
+        {
+            services.Register<IEditProtectionCredentialService>(credentialService);
+        }
+
+        services.Register<IEditAuthorization>(authorization);
+        services.Register<IEditSelectionRangeProvider>(selectionRangeProvider);
+        services.Register<IEditOperationClassifier>(operationClassifier);
+        services.Register<EditAuthorizationGate>(authorizationGate);
         if (session is IEditorBatchEdit batchEdit)
         {
             services.Register<IEditorBatchEdit>(batchEdit);

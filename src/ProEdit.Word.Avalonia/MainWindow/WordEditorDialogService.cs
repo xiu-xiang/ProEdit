@@ -37,4 +37,28 @@ internal sealed class WordEditorDialogService : IEditorDialogService
 
         return await dialog.ShowDialog<string?>(owner);
     }
+
+    public async ValueTask<bool> ConfirmAsync(string title, string message)
+    {
+        var viewModel = new ConfirmDialogViewModel
+        {
+            Title = title,
+            Message = message
+        };
+        var dialog = new ConfirmDialog { ViewModel = viewModel };
+        var owner = _ownerProvider();
+        if (owner is null)
+        {
+            dialog.Show();
+            return false;
+        }
+
+        viewModel.CloseRequested.RegisterHandler(context =>
+        {
+            context.SetOutput(System.Reactive.Unit.Default);
+            dialog.Close(context.Input);
+        });
+
+        return await dialog.ShowDialog<bool>(owner);
+    }
 }

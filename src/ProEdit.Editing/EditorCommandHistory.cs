@@ -20,6 +20,11 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
         _session = session ?? throw new ArgumentNullException(nameof(session));
     }
 
+    /// <summary>提交前复核授权；权限在命令执行期间变化时回滚快照。</summary>
+    public EditAuthorizationGate? Authorization { get; set; }
+
+    public IEditOperationClassifier? OperationClassifier { get; set; }
+
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
     public int Version { get; private set; }
@@ -113,6 +118,17 @@ public sealed class EditorCommandHistory : IEditorCommandHistory, IUndoRedoServi
         }
 
         _transactionDepth = 0;
+
+        // 实际提交前复核授权，防止异步等待或嵌套执行期间权限变化导致越权提交。
+        if (Authorization is not null && OperationClassifier is not null)
+        {
+            var operation = OperationClassifier.ClassifyCommand(command);
+            if (!Authorization.Check(session, operation).Allowed)
+            {
+                RestoreSnapshot(before);
+                return;
+            }
+        }
 
         var after = CaptureSnapshot(session);
         var afterStateId = ++_nextStateId;

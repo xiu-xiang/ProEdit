@@ -551,6 +551,12 @@ public partial class WordEditorControl : UserControl
             _reviewPane,
             RefreshReviewPaneItems,
             SetReviewPaneVisible));
+        _editorView.RegisterService<IReviewComparisonDialogService>(new WordEditorComparisonService(
+            ResolveOwnerWindow,
+            dialogService,
+            document => WindowFactory?.Invoke(document)));
+        _editorView.RegisterService<IRestrictEditingDialogService>(
+            new WordEditorRestrictEditingDialogService(ResolveOwnerWindow));
 
         AttachStyleManagerEvents();
     }

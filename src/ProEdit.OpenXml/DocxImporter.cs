@@ -21,6 +21,7 @@ using OpenXmlTableCellBorders = DocumentFormat.OpenXml.Wordprocessing.TableCellB
 using OpenXmlParagraphBorders = DocumentFormat.OpenXml.Wordprocessing.ParagraphBorders;
 using OpenXmlPageBorders = DocumentFormat.OpenXml.Wordprocessing.PageBorders;
 using ProEdit.Documents;
+using ProEditDocs = ProEdit.Documents;
 using ProEdit.Macros;
 using ProEdit.Primitives;
 using ProEditDocument = ProEdit.Documents.Document;
@@ -279,6 +280,8 @@ public sealed class DocxImporter
             return document;
         }
 
+        LoadEditableRanges(body, document);
+
         var styleResolver = new StyleResolver(mainPart, document);
         var listResolver = new ListResolver(mainPart, document, styleResolver);
         var imageResolver = new ImageResolver(mainPart, document.ThemeColors);
@@ -330,9 +333,27 @@ public sealed class DocxImporter
             document.Blocks.Add(new RevisionStartBlock(revision));
             foreach (var child in element.ChildElements)
             {
-                ProcessBlockElement(child);
+                ProcessBlockElement(NormalizeBlockRevisionChild(child));
             }
             document.Blocks.Add(new RevisionEndBlock(kind, revision.Id));
+        }
+
+        static OpenXmlElement NormalizeBlockRevisionChild(OpenXmlElement child)
+        {
+            // 块级 w:ins/w:del 在 SDK 中可能被解析为 run 级修订容器，其块级子元素退化为
+            // OpenXmlUnknownElement；按局部名重新构造为强类型块元素以便继续解析。
+            if (child is not OpenXmlUnknownElement unknown)
+            {
+                return child;
+            }
+
+            return unknown.LocalName switch
+            {
+                "p" => new Paragraph(unknown.OuterXml),
+                "tbl" => new Table(unknown.OuterXml),
+                "sdt" => new SdtBlock(unknown.OuterXml),
+                _ => child
+            };
         }
 
         void ProcessBlockElement(OpenXmlElement element)
@@ -918,6 +939,81 @@ public sealed class DocxImporter
         {
             document.FormsDesignMode = TryParseBoolAttribute(formsDesign, "val") ?? true;
         }
+    }
+
+    private static void LoadEditableRanges(Body body, ProEditDocument document)
+    {
+        document.EditableRanges.Clear();
+        var openRanges = new Dictionary<int, ProEditDocs.EditableRange>();
+        var paragraphIndex = 0;
+        foreach (var element in body.Elements())
+        {
+            if (element is not Paragraph paragraph)
+            {
+                continue;
+            }
+
+            var offset = 0;
+            foreach (var node in EnumeratePermissionNodes(paragraph))
+            {
+                if (IsPermissionElement(node, "permStart"))
+                {
+                    TryParseIntAttribute(node, "id", out var id);
+                    openRanges[id] = new ProEditDocs.EditableRange
+                    {
+                        Id = id,
+                        EditorGroup = ReadSettingsAttribute(node, "edGrp"),
+                        Editor = ReadSettingsAttribute(node, "ed"),
+                        StartParagraphIndex = paragraphIndex,
+                        StartOffset = offset
+                    };
+                }
+                else if (IsPermissionElement(node, "permEnd"))
+                {
+                    if (TryParseIntAttribute(node, "id", out var id) && openRanges.Remove(id, out var range))
+                    {
+                        range.EndParagraphIndex = paragraphIndex;
+                        range.EndOffset = offset;
+                        document.EditableRanges[id] = range;
+                    }
+                }
+                else if (node is DocumentFormat.OpenXml.Wordprocessing.Text text)
+                {
+                    offset += text.Text?.Length ?? 0;
+                }
+            }
+
+            paragraphIndex++;
+        }
+    }
+
+    private static IEnumerable<OpenXmlElement> EnumeratePermissionNodes(OpenXmlElement element)
+    {
+        if (IsPermissionElement(element, "permStart") || IsPermissionElement(element, "permEnd"))
+        {
+            yield return element;
+            yield break;
+        }
+
+        if (element is DocumentFormat.OpenXml.Wordprocessing.Text)
+        {
+            yield return element;
+            yield break;
+        }
+
+        foreach (var child in element.ChildElements)
+        {
+            foreach (var node in EnumeratePermissionNodes(child))
+            {
+                yield return node;
+            }
+        }
+    }
+
+    private static bool IsPermissionElement(OpenXmlElement element, string localName)
+    {
+        return string.Equals(element.NamespaceUri, WordprocessingNamespace, StringComparison.OrdinalIgnoreCase)
+               && string.Equals(element.LocalName, localName, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsDocumentProtectionElement(OpenXmlElement element)

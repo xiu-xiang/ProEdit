@@ -262,12 +262,25 @@ public interface IEditorDialogService
 {
     ValueTask ShowMessageAsync(string title, string message);
     ValueTask<string?> PromptAsync(string title, string prompt, string? initialValue = null);
+
+    /// <summary>显示需要用户确认的操作提示，返回用户是否确认。</summary>
+    ValueTask<bool> ConfirmAsync(string title, string message);
 }
 
 public interface IProofingDialogService
 {
     ValueTask ShowSpellingGrammarAsync();
     ValueTask ShowThesaurusAsync();
+}
+
+/// <summary>审阅“比较/合并文档”的宿主交互入口，由桌面宿主提供文件选择与结果窗口。</summary>
+public interface IReviewComparisonDialogService
+{
+    /// <summary>选择目标文档并与当前文档比较，返回是否生成了比较结果。</summary>
+    ValueTask<bool> CompareDocumentsAsync(Document currentDocument);
+
+    /// <summary>以同一基线合并文档，返回是否生成了合并结果。</summary>
+    ValueTask<bool> CombineDocumentsAsync(Document currentDocument);
 }
 
 public interface IMacroManagerService

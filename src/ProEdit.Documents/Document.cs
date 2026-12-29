@@ -24,6 +24,7 @@ public sealed class Document
     public DocumentProperties Properties { get; } = new DocumentProperties();
     public DocumentCompatibilitySettings Compatibility { get; } = new DocumentCompatibilitySettings();
     public DocumentProtectionSettings Protection { get; } = new DocumentProtectionSettings();
+    public Dictionary<int, EditableRange> EditableRanges { get; } = new();
     public Dictionary<string, XDocument> CustomXmlParts { get; } = new(StringComparer.OrdinalIgnoreCase);
     public DocumentRevisions Revisions { get; } = new DocumentRevisions();
     public DocumentMacros Macros { get; } = new DocumentMacros();

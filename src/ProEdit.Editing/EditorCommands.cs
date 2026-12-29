@@ -5,6 +5,12 @@ public interface IEditorCommand
     void Execute(IEditorMutableSession session);
 }
 
+/// <summary>由命令路由器创建的命令携带原始命令 ID，供统一授权门禁分类。</summary>
+public interface ICommandIdCarrier
+{
+    string CommandId { get; }
+}
+
 public interface IEditorUndoableCommand : IEditorCommand
 {
     bool IsUndoable { get; }
@@ -47,6 +53,8 @@ public sealed class EditorCommandDispatcher
     private readonly Dictionary<Type, object> _handlers = new();
     public IEditorCommandHistory? History { get; set; }
     public IEditorCommandExecutionObserver? ExecutionObserver { get; set; }
+    public EditAuthorizationGate? Authorization { get; set; }
+    public IEditOperationClassifier? OperationClassifier { get; set; }
 
     public void Register<TCommand>(IEditorCommandHandler<TCommand> handler) where TCommand : IEditorCommand
     {
@@ -62,6 +70,16 @@ public sealed class EditorCommandDispatcher
     {
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(session);
+
+        // 事务开始前的统一授权检查；被拒绝时不执行、不记录历史、不触发宏观察器。
+        if (Authorization is not null && OperationClassifier is not null)
+        {
+            var operation = OperationClassifier.ClassifyCommand(command);
+            if (!Authorization.Check(session, operation).Allowed)
+            {
+                return;
+            }
+        }
 
         ExecutionObserver?.OnCommandExecuting(command, session);
 

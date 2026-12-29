@@ -10,17 +10,23 @@ public sealed class EditorCommandRouterAdapter : IEditorCommandRouter, IEditorAs
     private readonly IEditorMutableSession _session;
     private readonly IEditorCommandObserver? _observer;
     private readonly IEditorFormatProfileService? _formatProfileService;
+    private readonly EditAuthorizationGate? _authorization;
+    private readonly IEditOperationClassifier? _operationClassifier;
 
     public EditorCommandRouterAdapter(
         EditorCommandDispatcher dispatcher,
         IEditorMutableSession session,
         IEditorCommandObserver? observer = null,
-        IEditorFormatProfileService? formatProfileService = null)
+        IEditorFormatProfileService? formatProfileService = null,
+        EditAuthorizationGate? authorization = null,
+        IEditOperationClassifier? operationClassifier = null)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _observer = observer;
         _formatProfileService = formatProfileService;
+        _authorization = authorization;
+        _operationClassifier = operationClassifier;
     }
 
     public void Register<TCommand>(
@@ -73,7 +79,7 @@ public sealed class EditorCommandRouterAdapter : IEditorCommandRouter, IEditorAs
         bool isUndoable = true)
     {
         ArgumentNullException.ThrowIfNull(execute);
-        Register(commandId, payload => new EditorPayloadCommand(payload, execute, isUndoable), canExecute);
+        Register(commandId, payload => new EditorPayloadCommand(commandId, payload, execute, isUndoable), canExecute);
     }
 
     public void RegisterAsyncAction(
@@ -100,6 +106,18 @@ public sealed class EditorCommandRouterAdapter : IEditorCommandRouter, IEditorAs
         if (_formatProfileService is not null && !_formatProfileService.CanExecuteCommand(commandId))
         {
             return false;
+        }
+
+        // UI 可用性同步反映授权状态；保护设置命令保持可用以便宿主校验密码。
+        if (_authorization is not null && _operationClassifier is not null)
+        {
+            var operation = _operationClassifier.ClassifyCommandId(commandId);
+            if (operation != EditOperationKind.None
+                && operation != EditOperationKind.ProtectionChange
+                && !_authorization.Check(_session, operation).Allowed)
+            {
+                return false;
+            }
         }
 
         if (_asyncBindings.TryGetValue(commandId, out var asyncBinding))

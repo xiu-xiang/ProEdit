@@ -78,6 +78,11 @@ public static class DocumentClone
         CopyDocumentProperties(source.Properties, target.Properties);
         CopyCompatibilitySettings(source.Compatibility, target.Compatibility);
         CopyProtectionSettings(source.Protection, target.Protection);
+        target.EditableRanges.Clear();
+        foreach (var range in source.EditableRanges)
+        {
+            target.EditableRanges[range.Key] = range.Value.Clone();
+        }
         CopyCustomXmlParts(source.CustomXmlParts, target.CustomXmlParts);
         CopyRevisions(source.Revisions, target.Revisions);
         CopyMacros(source.Macros, target.Macros);
@@ -1319,7 +1324,31 @@ public static class DocumentClone
         target.Effects = source.Effects?.Clone();
     }
 
-    private static void CopyParagraphProperties(ParagraphProperties source, ParagraphProperties target)
+    /// <summary>创建分节的深拷贝，用于比较合并结果追加目标文档的分节。</summary>
+    public static DocumentSection CloneSection(DocumentSection source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return new DocumentSection(
+            source.Properties.Clone(),
+            CloneHeaderFooter(source.Header),
+            CloneHeaderFooter(source.Footer),
+            CloneHeaderFooter(source.FirstHeader),
+            CloneHeaderFooter(source.FirstFooter),
+            CloneHeaderFooter(source.EvenHeader),
+            CloneHeaderFooter(source.EvenFooter));
+    }
+
+    /// <summary>创建段落属性的深拷贝。</summary>
+    public static ParagraphProperties CloneParagraphProperties(ParagraphProperties source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        var clone = new ParagraphProperties();
+        CopyParagraphProperties(source, clone);
+        return clone;
+    }
+
+    /// <summary>将源段落属性完整复制到目标实例。</summary>
+    public static void CopyParagraphProperties(ParagraphProperties source, ParagraphProperties target)
     {
         target.Alignment = source.Alignment;
         target.SpacingBefore = source.SpacingBefore;
@@ -1393,7 +1422,8 @@ public static class DocumentClone
         }
     }
 
-    private static void CopySectionProperties(SectionProperties source, SectionProperties target)
+    /// <summary>将源分节属性完整复制到目标实例。</summary>
+    public static void CopySectionProperties(SectionProperties source, SectionProperties target)
     {
         target.PageWidth = source.PageWidth;
         target.PageHeight = source.PageHeight;

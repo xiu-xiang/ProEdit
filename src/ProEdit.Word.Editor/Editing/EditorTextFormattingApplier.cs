@@ -226,7 +226,8 @@ internal sealed class EditorTextFormattingApplier
             {
                 StartOffset = sliceStart,
                 Length = sliceEnd - sliceStart,
-                Style = run.Style?.Clone()
+                Style = run.Style?.Clone(),
+                StyleId = run.StyleId
             });
         }
 
