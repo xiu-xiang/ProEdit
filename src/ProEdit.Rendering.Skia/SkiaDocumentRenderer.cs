@@ -813,37 +813,68 @@ public sealed partial class SkiaDocumentRenderer : IDocumentRenderer<SKCanvas>
             IReadOnlyList<LayoutEquation> equations,
             float gridSpacing)
         {
-            if (lineLength <= 0 || commentHighlightsByParagraph.Count == 0 || options.CommentHighlightColor.A == 0)
+            if (lineLength <= 0)
             {
                 return;
             }
 
-            if (!commentHighlightsByParagraph.TryGetValue(paragraphIndex, out var spans))
+            var speech = options.SpeechHighlight?.Normalize();
+            var hasSpeech = speech is { IsEmpty: false } && options.SpeechHighlightColor.A > 0;
+            var hasComments = commentHighlightsByParagraph.TryGetValue(paragraphIndex, out var spans)
+                              && options.CommentHighlightColor.A > 0;
+            if (!hasComments && !hasSpeech)
             {
                 return;
             }
 
-            var highlightPaint = GetHighlightPaint(options.CommentHighlightColor);
             var lineEnd = lineStart + lineLength;
-            foreach (var span in spans)
+            if (hasComments)
             {
-                var spanStart = Math.Max(lineStart, span.StartOffset);
-                var spanEnd = Math.Min(lineEnd, span.EndOffset);
-                if (spanEnd <= spanStart)
+                var highlightPaint = GetHighlightPaint(options.CommentHighlightColor);
+                foreach (var span in spans!)
                 {
-                    continue;
-                }
+                    var spanStart = Math.Max(lineStart, span.StartOffset);
+                    var spanEnd = Math.Min(lineEnd, span.EndOffset);
+                    if (spanEnd <= spanStart)
+                    {
+                        continue;
+                    }
 
-                var startOffset = spanStart - lineStart;
-                var endOffset = spanEnd - lineStart;
-                var highlightX1 = MeasureLineOffset(lineText, baseRtl, runs, images, shapes, charts, equations, startOffset, gridSpacing, GetRunMetrics);
-                var highlightX2 = MeasureLineOffset(lineText, baseRtl, runs, images, shapes, charts, equations, endOffset, gridSpacing, GetRunMetrics);
-                if (highlightX2 <= highlightX1)
+                    var startOffset = spanStart - lineStart;
+                    var endOffset = spanEnd - lineStart;
+                    var highlightX1 = MeasureLineOffset(lineText, baseRtl, runs, images, shapes, charts, equations, startOffset, gridSpacing, GetRunMetrics);
+                    var highlightX2 = MeasureLineOffset(lineText, baseRtl, runs, images, shapes, charts, equations, endOffset, gridSpacing, GetRunMetrics);
+                    if (highlightX2 <= highlightX1)
+                    {
+                        continue;
+                    }
+
+                    DrawLineRangeRect(lineX, lineY, lineHeight, textDirection, highlightX1, highlightX2, highlightPaint);
+                }
+            }
+
+            if (hasSpeech)
+            {
+                var highlight = speech!.Value;
+                if (paragraphIndex >= highlight.Start.ParagraphIndex && paragraphIndex <= highlight.End.ParagraphIndex)
                 {
-                    continue;
+                    var paragraphStart = paragraphIndex == highlight.Start.ParagraphIndex ? highlight.Start.Offset : 0;
+                    var paragraphEnd = paragraphIndex == highlight.End.ParagraphIndex ? highlight.End.Offset : int.MaxValue;
+                    var speechStart = Math.Max(lineStart, paragraphStart);
+                    var speechEnd = Math.Min(lineEnd, paragraphEnd);
+                    if (speechEnd > speechStart)
+                    {
+                        var startOffset = speechStart - lineStart;
+                        var endOffset = speechEnd - lineStart;
+                        var speechX1 = MeasureLineOffset(lineText, baseRtl, runs, images, shapes, charts, equations, startOffset, gridSpacing, GetRunMetrics);
+                        var speechX2 = MeasureLineOffset(lineText, baseRtl, runs, images, shapes, charts, equations, endOffset, gridSpacing, GetRunMetrics);
+                        if (speechX2 > speechX1)
+                        {
+                            var speechPaint = GetHighlightPaint(options.SpeechHighlightColor);
+                            DrawLineRangeRect(lineX, lineY, lineHeight, textDirection, speechX1, speechX2, speechPaint);
+                        }
+                    }
                 }
-
-                DrawLineRangeRect(lineX, lineY, lineHeight, textDirection, highlightX1, highlightX2, highlightPaint);
             }
         }
 

@@ -8326,7 +8326,8 @@ public sealed class DocxImporter
             var contentType = embeddedInfo.ContentType!;
             var placeholder = new ImageInline(Array.Empty<byte>(), width, height, contentType)
             {
-                EmbeddedObject = embeddedInfo
+                EmbeddedObject = embeddedInfo,
+                AlternativeText = ResolveDrawingAltText(drawing)
             };
             return placeholder;
         }
@@ -8378,7 +8379,8 @@ public sealed class DocxImporter
             var contentType = embeddedInfo.ContentType!;
             return new ImageInline(Array.Empty<byte>(), placeholderWidth, placeholderHeight, contentType)
             {
-                EmbeddedObject = embeddedInfo
+                EmbeddedObject = embeddedInfo,
+                AlternativeText = GetAttributeValue(FindVmlShapeElement(element), "alt")
             };
         }
 
@@ -8391,7 +8393,8 @@ public sealed class DocxImporter
         var (width, height) = GetVmlSize(element);
         var shapeInline = new ShapeInline(width, height)
         {
-            Name = GetAttributeValue(shapeElement, "id")
+            Name = GetAttributeValue(shapeElement, "id"),
+            AlternativeText = GetAttributeValue(shapeElement, "alt")
         };
 
         var shapeTypeElement = ResolveVmlShapeType(shapeElement, element);
@@ -8961,6 +8964,7 @@ public sealed class DocxImporter
         var docProps = drawing.Descendants<DW.DocProperties>().FirstOrDefault();
         shapeInline.Name = docProps?.Name?.Value
             ?? shape.GetFirstChild<Wps.NonVisualDrawingProperties>()?.Name?.Value;
+        shapeInline.AlternativeText = ResolveDocPropertiesAltText(docProps);
 
         ApplyShapeProperties(spPr, shapeInline.Properties, styleResolver.ThemeColors, imageResolver);
         if (transform is not null)
@@ -11293,22 +11297,32 @@ public sealed class DocxImporter
             }
 
             var (width, height) = GetVmlSize(element);
+            var vmlAltText = GetAttributeValue(FindVmlShapeElement(element), "alt");
             var imageData = element.Descendants()
                 .FirstOrDefault(node => node.LocalName.Equals("imagedata", StringComparison.OrdinalIgnoreCase));
             if (imageData is null)
             {
-                return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole");
+                return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole")
+            {
+                AlternativeText = vmlAltText
+            };
             }
 
             var idAttribute = GetAttributeValue(imageData, "id", RelationshipNamespace);
             if (string.IsNullOrWhiteSpace(idAttribute))
             {
-                return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole");
+                return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole")
+            {
+                AlternativeText = vmlAltText
+            };
             }
 
             if (TryGetRelatedPart(_part, idAttribute) is not ImagePart imagePart)
             {
-                return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole");
+                return new ImageInline(Array.Empty<byte>(), width, height, "application/vnd.ms-office.ole")
+            {
+                AlternativeText = vmlAltText
+            };
             }
 
             using var stream = imagePart.GetStream();
@@ -11318,6 +11332,7 @@ public sealed class DocxImporter
 
             var inline = new ImageInline(data, width, height, imagePart.ContentType)
             {
+                AlternativeText = vmlAltText,
                 Effects = ParseDrawingEffects(element, _themeColors)
             };
 
@@ -11341,7 +11356,10 @@ public sealed class DocxImporter
                 return null;
             }
 
-            return new ImageInline(Array.Empty<byte>(), width, height, contentType);
+            return new ImageInline(Array.Empty<byte>(), width, height, contentType)
+            {
+                AlternativeText = ResolveDrawingAltText(drawing)
+            };
         }
 
         private static void ApplyImageTransform(ImageInline image, Drawing drawing)
@@ -11402,7 +11420,10 @@ public sealed class DocxImporter
             var width = extent?.Cx?.Value is long cx ? EmuToDip(cx) : 100f;
             var height = extent?.Cy?.Value is long cy ? EmuToDip(cy) : 100f;
 
-            return new ImageInline(data, width, height, imagePart.ContentType);
+            return new ImageInline(data, width, height, imagePart.ContentType)
+            {
+                AlternativeText = ResolveDrawingAltText(drawing)
+            };
         }
 
         private static string? ResolveDrawingContentType(Drawing drawing)
@@ -11534,13 +11555,32 @@ public sealed class DocxImporter
             var width = extent?.Cx?.Value is long cx ? EmuToDip(cx) : 100f;
             var height = extent?.Cy?.Value is long cy ? EmuToDip(cy) : 100f;
             var model = TryParseChartModel(chartPart, _themeColors);
+            var chartProperties = drawing.Descendants<DW.DocProperties>().FirstOrDefault();
             var chart = new ChartInline(width, height, model, data)
             {
-                Name = drawing.Descendants<DW.DocProperties>().FirstOrDefault()?.Name?.Value
+                Name = chartProperties?.Name?.Value,
+                AlternativeText = ResolveDocPropertiesAltText(chartProperties)
             };
             CollectChartRelatedParts(chartPart, chart.RelatedParts);
             return chart;
         }
+    }
+
+    private static string? ResolveDocPropertiesAltText(DW.DocProperties? properties)
+    {
+        if (properties is null)
+        {
+            return null;
+        }
+
+        return !string.IsNullOrWhiteSpace(properties.Description?.Value)
+            ? properties.Description!.Value
+            : properties.Title?.Value;
+    }
+
+    private static string? ResolveDrawingAltText(Drawing drawing)
+    {
+        return ResolveDocPropertiesAltText(drawing.Descendants<DW.DocProperties>().FirstOrDefault());
     }
 
     /// <summary>

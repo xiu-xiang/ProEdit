@@ -6,7 +6,8 @@
              xmlns:ribbon="clr-namespace:ProEdit.Ribbon;assembly=ProEdit.Ribbon"
              xmlns:ribbonControls="clr-namespace:ProEdit.Ribbon.Avalonia;assembly=ProEdit.Ribbon.Avalonia"
              mc:Ignorable="d" d:DesignWidth="1024" d:DesignHeight="768"
-             x:Class="ProEdit.Word.Avalonia.WordEditorControl">
+             x:Class="ProEdit.Word.Avalonia.WordEditorControl"
+             AutomationProperties.Name="Word 文档编辑器">
     <UserControl.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>

@@ -3,6 +3,8 @@ using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Primitives;
 using ProEdit.Word.Editor.Comparison;
+using ProEdit.Word.Editor.Accessibility;
+using ProEdit.Word.Editor.Language;
 
 namespace ProEdit.Word.Editor.Editing;
 
@@ -24,6 +26,21 @@ public sealed class EditorReviewCommandMap
     /// <summary>最近一次限制编辑授权拒绝原因；成功或重置时为空。</summary>
     public string LastProtectionDenial { get; private set; } = string.Empty;
 
+    /// <summary>最近一次无障碍规则检查结果（规则检查，不代表合规认证）。</summary>
+    public AccessibilityReport? LastAccessibilityReport { get; private set; }
+
+    /// <summary>最近一次无障碍修复结果。</summary>
+    public AccessibilityFixResult? LastAccessibilityFixResult { get; private set; }
+
+    /// <summary>最近一次翻译预览；未配置服务、取消或失败时为空。</summary>
+    public TranslationPreview? LastTranslationPreview { get; private set; }
+
+    /// <summary>最近一次翻译应用结果；过期版本会返回明确失败且不覆盖新输入。</summary>
+    public TranslationApplyResult? LastTranslationApplyResult { get; private set; }
+
+    /// <summary>最近一次朗读相关提示（无引擎、空选区或失败原因）。</summary>
+    public string? LastSpeechMessage { get; private set; }
+
     public EditorReviewCommandMap(EditorCommandRouterAdapter router, IEditorMutableSession session, EditorServices services)
     {
         _router = router ?? throw new ArgumentNullException(nameof(router));
@@ -42,10 +59,20 @@ public sealed class EditorReviewCommandMap
         _router.RegisterAction(EditorReviewCommandIds.Proofing.IgnoreWord, (_, __) => IgnoreWord(), (context, _) => HasParagraphs(context));
         _router.RegisterAction(EditorReviewCommandIds.Proofing.AddToDictionary, (_, __) => AddWordToDictionary(), (context, _) => HasParagraphs(context));
 
-        _router.RegisterAction(EditorReviewCommandIds.Speech.ReadAloud, (_, __) => ShowNotImplemented("Read Aloud", "Read Aloud is not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
-        _router.RegisterAction(EditorReviewCommandIds.Accessibility.CheckAccessibility, (_, __) => ShowNotImplemented("Accessibility", "Accessibility checks are not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Speech.ReadAloud, (_, __) => ReadAloud(), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Speech.Pause, (session, payload) => { _ = PauseSpeechAsync(); }, (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Speech.Resume, (session, payload) => { _ = ResumeSpeechAsync(); }, (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Speech.Stop, (session, payload) => { _ = StopSpeechAsync(); }, (context, _) => HasParagraphs(context), isUndoable: false);
 
-        _router.RegisterAction(EditorReviewCommandIds.Language.Translate, (_, __) => ShowNotImplemented("Translate", "Translation is not available yet."), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Accessibility.CheckAccessibility, (_, __) => CheckAccessibility(), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Accessibility.NavigateIssue, (_, payload) => NavigateAccessibilityIssue(payload), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(EditorReviewCommandIds.Accessibility.ApplyFix, (_, payload) => ApplyAccessibilityFix(payload), (context, _) => HasParagraphs(context));
+
+        _router.RegisterAction(EditorReviewCommandIds.Language.Translate, (_, payload) => Translate(payload), (context, _) => HasParagraphs(context), isUndoable: false);
+        _router.RegisterAction(
+            EditorReviewCommandIds.Language.ApplyTranslation,
+            (_, payload) => ApplyTranslation(payload),
+            (context, payload) => HasParagraphs(context) && CanApplyTranslation(payload));
         _router.RegisterAction(EditorReviewCommandIds.Language.SetLanguage, (_, payload) => SetLanguage(payload), (context, _) => HasParagraphs(context));
 
         _router.RegisterAction(EditorReviewCommandIds.Comments.NewComment, (_, payload) => InsertComment(payload), (context, _) => HasParagraphs(context));
@@ -335,6 +362,323 @@ public sealed class EditorReviewCommandMap
         }
 
         _ = dialog.ShowMessageAsync(title, message);
+    }
+
+
+    private AccessibilityRuleService ResolveAccessibilityService()
+    {
+        return _services.TryGet<AccessibilityRuleService>(out var service) ? service : new AccessibilityRuleService();
+    }
+
+    private DocumentTranslationService ResolveTranslationService()
+    {
+        return _services.TryGet<DocumentTranslationService>(out var service) ? service : new DocumentTranslationService();
+    }
+
+    private void ReadAloud()
+    {
+        if (!_services.TryGet<ISpeechService>(out var speech) || !speech.IsAvailable)
+        {
+            LastSpeechMessage = "当前宿主未提供可用的语音朗读引擎，无法朗读。";
+            ShowNotImplemented("朗读", LastSpeechMessage);
+            return;
+        }
+
+        if (!_services.TryGet<SpeechPlaybackController>(out var controller))
+        {
+            controller = new SpeechPlaybackController(_session);
+        }
+
+        var range = _session.Selection.Normalize();
+        if (range.IsEmpty)
+        {
+            LastSpeechMessage = "请先选择要朗读的文本。";
+            ShowNotImplemented("朗读", LastSpeechMessage);
+            return;
+        }
+
+        var text = ExtractDocumentText(range);
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            LastSpeechMessage = "所选范围没有可朗读的文本。";
+            ShowNotImplemented("朗读", LastSpeechMessage);
+            return;
+        }
+
+        var language = _session.Document.DefaultTextStyle.Language;
+        _ = StartSpeechAsync(controller, speech, text, language, range);
+    }
+
+    private async Task StartSpeechAsync(
+        SpeechPlaybackController controller,
+        ISpeechService speech,
+        string text,
+        string? language,
+        TextRange range)
+    {
+        var result = await controller.StartAsync(speech, text, language, range);
+        LastSpeechMessage = result.ErrorMessage;
+        if (!result.Succeeded)
+        {
+            ShowNotImplemented("朗读", result.ErrorMessage ?? "无法开始朗读。");
+        }
+    }
+
+    private async Task PauseSpeechAsync()
+    {
+        if (!_services.TryGet<SpeechPlaybackController>(out var controller))
+        {
+            return;
+        }
+
+        var result = await controller.PauseAsync();
+        if (!result.Succeeded)
+        {
+            LastSpeechMessage = result.ErrorMessage;
+        }
+    }
+
+    private async Task ResumeSpeechAsync()
+    {
+        if (!_services.TryGet<SpeechPlaybackController>(out var controller))
+        {
+            return;
+        }
+
+        var result = await controller.ResumeAsync();
+        if (!result.Succeeded)
+        {
+            LastSpeechMessage = result.ErrorMessage;
+        }
+    }
+
+    private async Task StopSpeechAsync()
+    {
+        if (!_services.TryGet<SpeechPlaybackController>(out var controller))
+        {
+            return;
+        }
+
+        var result = await controller.StopAsync();
+        if (!result.Succeeded)
+        {
+            LastSpeechMessage = result.ErrorMessage;
+        }
+    }
+
+    private string ExtractDocumentText(TextRange range)
+    {
+        var normalized = range.Normalize();
+        var builder = new StringBuilder();
+        for (var paragraphIndex = normalized.Start.ParagraphIndex; paragraphIndex <= normalized.End.ParagraphIndex; paragraphIndex++)
+        {
+            var paragraph = _session.Document.GetParagraph(paragraphIndex);
+            var paragraphText = DocumentEditHelpers.GetParagraphText(paragraph);
+            if (paragraphIndex > normalized.Start.ParagraphIndex)
+            {
+                builder.Append('\n');
+            }
+
+            var from = paragraphIndex == normalized.Start.ParagraphIndex
+                ? Math.Clamp(normalized.Start.Offset, 0, paragraphText.Length)
+                : 0;
+            var to = paragraphIndex == normalized.End.ParagraphIndex
+                ? Math.Clamp(normalized.End.Offset, 0, paragraphText.Length)
+                : paragraphText.Length;
+            if (to > from)
+            {
+                builder.Append(paragraphText, from, to - from);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private void CheckAccessibility()
+    {
+        var report = ResolveAccessibilityService().Analyze(_session.Document);
+        LastAccessibilityReport = report;
+        if (!TryGetDialogService(out var dialog))
+        {
+            return;
+        }
+
+        if (!report.HasIssues)
+        {
+            _ = dialog.ShowMessageAsync(
+                "无障碍检查",
+                "未发现缺失替代文本、标题跳级或表头语义问题（仅为规则检查，不代表无障碍合规认证）。");
+            return;
+        }
+
+        var lines = report.Issues.Take(10).Select(issue => "• " + issue.Message);
+        var summary = $"发现 {report.Issues.Count} 个无障碍规则问题（仅为规则检查，不代表无障碍合规认证）：\n"
+                      + string.Join("\n", lines);
+        _ = dialog.ShowMessageAsync("无障碍检查", summary);
+    }
+
+    private void NavigateAccessibilityIssue(object? payload)
+    {
+        if (payload is not AccessibilityIssue issue)
+        {
+            LastAccessibilityFixResult = new AccessibilityFixResult(false, "提供 AccessibilityIssue 载荷以定位无障碍问题。");
+            ShowNotImplemented("无障碍检查", LastAccessibilityFixResult.Message);
+            return;
+        }
+
+        if (ResolveAccessibilityService().TryGetNavigationRange(_session.Document, issue, out var range))
+        {
+            _session.SetSelection(range);
+            return;
+        }
+
+        LastAccessibilityFixResult = new AccessibilityFixResult(false, "无法定位该问题：目标段落可能已被删除。");
+        ShowNotImplemented("无障碍检查", LastAccessibilityFixResult.Message);
+    }
+
+    private void ApplyAccessibilityFix(object? payload)
+    {
+        AccessibilityIssue? issue = payload switch
+        {
+            AccessibilityFixRequest request => request.Issue,
+            AccessibilityIssue direct => direct,
+            _ => null
+        };
+        if (issue is null)
+        {
+            LastAccessibilityFixResult = new AccessibilityFixResult(false, "提供 AccessibilityIssue 或 AccessibilityFixRequest 载荷以修复问题。");
+            ShowNotImplemented("无障碍检查", LastAccessibilityFixResult.Message);
+            return;
+        }
+
+        var alternativeText = payload is AccessibilityFixRequest requestPayload ? requestPayload.AlternativeText : null;
+        var result = ResolveAccessibilityService().ApplyFix(_session.Document, issue, alternativeText);
+        LastAccessibilityFixResult = result;
+        if (!result.Succeeded)
+        {
+            ShowNotImplemented("无障碍检查", result.Message);
+            return;
+        }
+
+        _session.RefreshLayout();
+    }
+
+    private void Translate(object? payload)
+    {
+        if (!_services.TryGet<ITranslationService>(out var translation))
+        {
+            LastSpeechMessage = "当前宿主未配置翻译服务，无法翻译。";
+            ShowNotImplemented("翻译", LastSpeechMessage);
+            return;
+        }
+
+        var translationService = ResolveTranslationService();
+        if (payload is EditorTranslationRequest request)
+        {
+            _ = CreateTranslationPreviewAsync(translationService, translation, request.TargetLanguage, request.SourceLanguage);
+            return;
+        }
+
+        if (!TryGetDialogService(out var dialog))
+        {
+            ShowNotImplemented("翻译", "提供 EditorTranslationRequest 载荷或宿主对话框服务以翻译文本。");
+            return;
+        }
+
+        _ = TranslateInteractiveAsync(translationService, translation, dialog);
+    }
+
+    private async Task CreateTranslationPreviewAsync(
+        DocumentTranslationService service,
+        ITranslationService translation,
+        string targetLanguage,
+        string? sourceLanguage)
+    {
+        var state = _services.TryGet<IEditorDocumentState>(out var documentState) ? documentState : null;
+        var result = await service.CreatePreviewAsync(_session, translation, targetLanguage, sourceLanguage, state);
+        LastTranslationPreview = result.Preview;
+        if (!result.Succeeded || result.Preview is null)
+        {
+            if (TryGetDialogService(out var dialog))
+            {
+                await dialog.ShowMessageAsync("翻译", result.ErrorMessage ?? "翻译失败，文档内容未修改。");
+            }
+        }
+    }
+
+    private async Task TranslateInteractiveAsync(
+        DocumentTranslationService service,
+        ITranslationService translation,
+        IEditorDialogService dialog)
+    {
+        var target = await dialog.PromptAsync("翻译", "目标语言代码（例如 en-US）：", "en-US");
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return;
+        }
+
+        var state = _services.TryGet<IEditorDocumentState>(out var documentState) ? documentState : null;
+        var result = await service.CreatePreviewAsync(_session, translation, target, sourceLanguage: null, state);
+        if (!result.Succeeded || result.Preview is null)
+        {
+            await dialog.ShowMessageAsync("翻译", result.ErrorMessage ?? "翻译失败，文档内容未修改。");
+            return;
+        }
+
+        LastTranslationPreview = result.Preview;
+        var confirmed = await dialog.ConfirmAsync(
+            "翻译预览",
+            $"目标语言：{result.Preview.TargetLanguage}\n\n源文本：\n{result.Preview.SourceText}\n\n译文：\n{result.Preview.TranslatedText}\n\n是否用译文替换选中的文本？");
+        if (!confirmed)
+        {
+            return;
+        }
+
+        var applied = await _router.ExecuteAsync(EditorReviewCommandIds.Language.ApplyTranslation, result.Preview);
+        if (!applied)
+        {
+            await dialog.ShowMessageAsync("翻译", "文档内容已发生变化，翻译预览已过期，未覆盖新输入。");
+        }
+    }
+
+    private bool CanApplyTranslation(object? payload)
+    {
+        if (payload is not TranslationPreview preview)
+        {
+            return false;
+        }
+
+        if (!_services.TryGet<IEditorDocumentState>(out var documentState))
+        {
+            return true;
+        }
+
+        return preview.DocumentStateId == documentState.ContentStateId
+               && preview.DocumentVersion == documentState.Revision;
+    }
+
+    private void ApplyTranslation(object? payload)
+    {
+        if (payload is not TranslationPreview preview)
+        {
+            LastTranslationApplyResult = new TranslationApplyResult(
+                false,
+                TranslationFailure.InvalidRequest,
+                "没有可应用的翻译预览。");
+            ShowNotImplemented("翻译", LastTranslationApplyResult.ErrorMessage!);
+            return;
+        }
+
+        var state = _services.TryGet<IEditorDocumentState>(out var documentState) ? documentState : null;
+        var result = ResolveTranslationService().ApplyPreview(_session, preview, state);
+        LastTranslationApplyResult = result;
+        if (!result.Succeeded)
+        {
+            ShowNotImplemented("翻译", result.ErrorMessage ?? "无法应用翻译预览。");
+            return;
+        }
+
+        _session.RefreshLayout();
     }
 
     private void ShowWordCount()

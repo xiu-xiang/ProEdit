@@ -9,6 +9,9 @@ public sealed class ChartInline : Inline
     public byte[]? PartData { get; }
     public string? Name { get; set; }
 
+    /// <summary>替代文本（DOCX 中对应 wp:docPr@descr），用于无障碍朗读。</summary>
+    public string? AlternativeText { get; set; }
+
     /// <summary>图表部件引用的原始关联资源，随文档克隆与导出保留。</summary>
     public List<ChartRelatedPart> RelatedParts { get; } = new();
 

@@ -8310,6 +8310,7 @@ public sealed class DocxExporter
         var heightEmu = DipToEmu(shapeInline.Height);
         var name = string.IsNullOrWhiteSpace(shapeInline.Name) ? "Shape" : shapeInline.Name;
         var docProperties = new DW.DocProperties { Id = 1U, Name = name };
+        ApplyAlternativeText(docProperties, shapeInline.AlternativeText);
 
         var shapeProperties = BuildShapeProperties(shapeInline, widthEmu, heightEmu, imageWriter);
         var bodyProperties = BuildShapeBodyProperties(shapeInline.TextBox);
@@ -9553,6 +9554,7 @@ public sealed class DocxExporter
         var widthEmu = DipToEmu(imageInline.Width);
         var heightEmu = DipToEmu(imageInline.Height);
         var docProperties = new DW.DocProperties { Id = 1U, Name = "Picture" };
+        ApplyAlternativeText(docProperties, imageInline.AlternativeText);
         var transform = new A.Transform2D(
             new A.Offset { X = 0L, Y = 0L },
             new A.Extents { Cx = widthEmu, Cy = heightEmu });
@@ -9612,6 +9614,7 @@ public sealed class DocxExporter
         var widthEmu = DipToEmu(imageInline.Width);
         var heightEmu = DipToEmu(imageInline.Height);
         var docProperties = new DW.DocProperties { Id = 1U, Name = "Diagram" };
+        ApplyAlternativeText(docProperties, imageInline.AlternativeText);
 
         var graphicData = new A.GraphicData { Uri = DiagramNamespace };
         var relIdsElement = new OpenXmlUnknownElement("dgm", "relIds", DiagramNamespace);
@@ -9647,6 +9650,7 @@ public sealed class DocxExporter
         var heightEmu = DipToEmu(chartInline.Height);
         var name = string.IsNullOrWhiteSpace(chartInline.Name) ? "Chart" : chartInline.Name;
         var docProperties = new DW.DocProperties { Id = 1U, Name = name };
+        ApplyAlternativeText(docProperties, chartInline.AlternativeText);
 
         var graphic = new A.Graphic(
             new A.GraphicData(
@@ -9654,6 +9658,14 @@ public sealed class DocxExporter
             { Uri = "http://schemas.openxmlformats.org/drawingml/2006/chart" });
 
         return CreateDrawingContainer(docProperties, graphic, widthEmu, heightEmu, anchor);
+    }
+
+    private static void ApplyAlternativeText(DW.DocProperties docProperties, string? alternativeText)
+    {
+        if (!string.IsNullOrWhiteSpace(alternativeText))
+        {
+            docProperties.Description = alternativeText;
+        }
     }
 
     private static Drawing CreateDrawingContainer(DW.DocProperties docProperties, A.Graphic graphic, long widthEmu, long heightEmu, FloatingAnchor? anchor)

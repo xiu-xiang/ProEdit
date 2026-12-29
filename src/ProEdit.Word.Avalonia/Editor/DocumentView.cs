@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Threading;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -25,6 +26,7 @@ using ProEdit.Rendering;
 using ProEdit.Rendering.Skia;
 using ProEdit.Word.Editor;
 using ProEdit.Word.Editor.Editing;
+using ProEdit.Word.Editor.Language;
 using RenderOptions = ProEdit.Rendering.RenderOptions;
 
 namespace ProEdit.Word.Avalonia;
@@ -124,6 +126,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
     private readonly SkiaDocumentRenderer _renderer = new SkiaDocumentRenderer();
     private readonly SkiaDocumentRenderer _thumbnailRenderer = new SkiaDocumentRenderer();
     private SkiaDocumentFontResolver? _fontResolver;
+    private SpeechPlaybackController? _speechController;
     private readonly RenderOptions _renderOptions = new RenderOptions
     {
         BackgroundColor = new DocColor(238, 241, 245),
@@ -285,6 +288,8 @@ public sealed class DocumentView : Control, ILogicalScrollable
 
     public DocumentView()
     {
+        AutomationProperties.SetName(this, "文档编辑区");
+        AutomationProperties.SetHelpText(this, "包含文档文本、选区与可编辑状态；方向键移动光标，Shift 加方向键选择文本。");
         Focusable = true;
         _kernel = new EditorKernel(_sessionFactory);
         _imeClient = new WordTextInputMethodClient(this);
@@ -2974,6 +2979,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         EndShapeTextEdit();
         EndHeaderFooterEdit();
         StopInkReplay();
+        StopSpeechOnDocumentChange();
         _editor.Changed -= OnEditorChanged;
         _editor = CreateEditor(document);
         _editor.UpdateLayout((float)Bounds.Width, (float)Bounds.Height);
@@ -2989,6 +2995,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
         EndShapeTextEdit();
         EndHeaderFooterEdit();
         StopInkReplay();
+        StopSpeechOnDocumentChange();
         _editor.Changed -= OnEditorChanged;
         ConfigureMeasurer(document);
 
@@ -6720,6 +6727,7 @@ public sealed class DocumentView : Control, ILogicalScrollable
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnDetachedFromVisualTree(e);
+        StopSpeechOnDocumentChange();
         _fontResolver?.Dispose();
         _fontResolver = null;
         DisableCollaboration();
@@ -6733,9 +6741,63 @@ public sealed class DocumentView : Control, ILogicalScrollable
             or Key.Tab;
     }
 
+    private void AttachSpeechPlayback()
+    {
+        if (_speechController is not null)
+        {
+            _speechController.StateChanged -= OnSpeechStateChanged;
+            _speechController = null;
+        }
+
+        if (_kernel.Services.TryGet<SpeechPlaybackController>(out var controller))
+        {
+            _speechController = controller;
+            controller.StateChanged += OnSpeechStateChanged;
+            UpdateSpeechHighlight();
+        }
+    }
+
+    private void StopSpeechOnDocumentChange()
+    {
+        if (_speechController is { } controller)
+        {
+            controller.StateChanged -= OnSpeechStateChanged;
+            _speechController = null;
+            // StopAsync 在首次等待前清空高亮，返回的任务用于停止并释放旧语音会话。
+            _ = controller.StopAsync();
+        }
+
+        if (_renderOptions.SpeechHighlight is not null)
+        {
+            _renderOptions.SpeechHighlight = null;
+            InvalidateVisual();
+        }
+    }
+
+    private void OnSpeechStateChanged(object? sender, EventArgs e)
+    {
+        Dispatcher.UIThread.Post(UpdateSpeechHighlight);
+    }
+
+    private void UpdateSpeechHighlight()
+    {
+        var highlight = _speechController?.Highlight;
+        var nextRange = highlight is not null && ReferenceEquals(highlight.Document, _editor.Document)
+            ? highlight.Range
+            : (TextRange?)null;
+        if (Equals(_renderOptions.SpeechHighlight, nextRange))
+        {
+            return;
+        }
+
+        _renderOptions.SpeechHighlight = nextRange;
+        InvalidateVisual();
+    }
+
     private void ApplyEditorState()
     {
         _editor.Changed += OnEditorChanged;
+        AttachSpeechPlayback();
         _scrollOffset = default;
         UpdateDirtyPages(GetAllPages());
         UpdateScrollMetrics();

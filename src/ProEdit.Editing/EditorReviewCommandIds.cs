@@ -15,16 +15,22 @@ public static class EditorReviewCommandIds
     public static class Speech
     {
         public const string ReadAloud = "review.speech.readAloud";
+        public const string Pause = "review.speech.pause";
+        public const string Resume = "review.speech.resume";
+        public const string Stop = "review.speech.stop";
     }
 
     public static class Accessibility
     {
         public const string CheckAccessibility = "review.accessibility.check";
+        public const string NavigateIssue = "review.accessibility.navigate";
+        public const string ApplyFix = "review.accessibility.applyFix";
     }
 
     public static class Language
     {
         public const string Translate = "review.language.translate";
+        public const string ApplyTranslation = "review.language.applyTranslation";
         public const string SetLanguage = "review.language.set";
     }
 

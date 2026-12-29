@@ -19,6 +19,9 @@ public sealed class RenderOptions
     public DocColor FloatingSelectionColor { get; set; } = new DocColor(45, 125, 240, 180);
     public DocColor CaretColor { get; set; } = DocColor.Black;
     public DocColor CommentHighlightColor { get; set; } = new DocColor(255, 247, 205, 160);
+    public DocColor SpeechHighlightColor { get; set; } = new DocColor(255, 214, 102, 150);
+    /// <summary>语音朗读当前高亮范围；为空时不绘制。仅用于显示，不修改文档模型。</summary>
+    public TextRange? SpeechHighlight { get; set; }
     public DocColor PlaceholderFillColor { get; set; } = new DocColor(248, 248, 248);
     public DocColor PlaceholderStrokeColor { get; set; } = new DocColor(180, 180, 180);
     public DocColor PlaceholderTextColor { get; set; } = new DocColor(120, 120, 120);

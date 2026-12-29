@@ -2,6 +2,7 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:local="using:ProEdit.Word.Avalonia"
       x:Class="ProEdit.Word.Avalonia.WordDocumentMenu"
+      AutomationProperties.Name="文档菜单"
       Background="{DynamicResource RibbonSurfaceBrush}">
     <!-- 由宿主选择菜单位置，编辑器只提供菜单项。 -->
     <Menu.Styles>

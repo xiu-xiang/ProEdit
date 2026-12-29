@@ -2,6 +2,8 @@ using ProEdit.Documents;
 using ProEdit.Editing;
 using ProEdit.Macros;
 using ProEdit.Vba.Runtime;
+using ProEdit.Word.Editor.Accessibility;
+using ProEdit.Word.Editor.Language;
 
 namespace ProEdit.Word.Editor.Editing;
 
@@ -134,6 +136,10 @@ public static class EditorHomeServiceRegistry
         // 插入图片前统一做格式与像素预算检查，避免损坏或超大媒体进入模型。
         services.Register<IImageAssetInspector>(new ImageAssetInspector());
         services.Register<ISelectionTextService>(selectionTextService);
+        // F30：朗读播放控制、无障碍规则检查与翻译编排服务随编辑会话注册。
+        services.Register(new SpeechPlaybackController(session));
+        services.Register(new AccessibilityRuleService());
+        services.Register(new DocumentTranslationService());
         services.Register<IVbaRuntime>(vbaRuntime);
         services.Register<IMacroEngine>(macroEngine);
         services.Register<IEditorCommandObserver>(macroEngine);

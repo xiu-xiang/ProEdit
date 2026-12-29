@@ -504,7 +504,8 @@ public static class DocumentClone
             EmbeddedObject = CloneEmbeddedObject(source.EmbeddedObject),
             Diagram = CloneDiagram(source.Diagram),
             Effects = source.Effects?.Clone(),
-            Crop = source.Crop?.Clone()
+            Crop = source.Crop?.Clone(),
+            AlternativeText = source.AlternativeText
         };
         return clone;
     }
@@ -516,14 +517,18 @@ public static class DocumentClone
             source.Height,
             source.Properties.Clone(),
             CloneShapeTextBox(source.TextBox),
-            source.Name);
+            source.Name)
+        {
+            AlternativeText = source.AlternativeText
+        };
     }
 
     private static ChartInline CloneChartInline(ChartInline source)
     {
         var clone = new ChartInline(source.Width, source.Height, CloneChartModel(source.Model), CloneBytes(source.PartData))
         {
-            Name = source.Name
+            Name = source.Name,
+            AlternativeText = source.AlternativeText
         };
         foreach (var relatedPart in source.RelatedParts)
         {

@@ -9,6 +9,9 @@ public sealed class ShapeInline : Inline
     public ShapeTextBox? TextBox { get; set; }
     public string? Name { get; set; }
 
+    /// <summary>替代文本（DOCX 中对应 wp:docPr@descr），用于无障碍朗读。</summary>
+    public string? AlternativeText { get; set; }
+
     public ShapeInline(float width, float height)
     {
         Width = width;

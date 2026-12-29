@@ -13,6 +13,9 @@ public sealed class ImageInline : Inline
     public DrawingEffects? Effects { get; set; }
     public ImageCrop? Crop { get; set; }
 
+    /// <summary>替代文本（DOCX 中对应 wp:docPr@descr），用于无障碍朗读。</summary>
+    public string? AlternativeText { get; set; }
+
     public ImageInline(byte[] data, float width, float height, string contentType)
     {
         Data = data ?? throw new ArgumentNullException(nameof(data));
