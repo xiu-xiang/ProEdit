@@ -1,0 +1,41 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:ProEdit.Word.Avalonia"
+        x:Class="ProEdit.Word.Avalonia.DigitalSignatureDialog"
+        x:DataType="local:DigitalSignatureDialogViewModel"
+        Width="600"
+        Height="500"
+        MinWidth="480"
+        MinHeight="400"
+        WindowStartupLocation="CenterOwner"
+        Title="{Binding Title}">
+  <Grid RowDefinitions="Auto,*,Auto,Auto"
+        RowSpacing="10"
+        Margin="12">
+    <TextBlock Grid.Row="0"
+               Text="{Binding StatusText}"
+               FontWeight="SemiBold"
+               TextWrapping="Wrap" />
+    <TextBox Grid.Row="1"
+             Text="{Binding DetailText, Mode=OneWay}"
+             IsReadOnly="True"
+             AcceptsReturn="True"
+             TextWrapping="Wrap"
+             ScrollViewer.VerticalScrollBarVisibility="Auto" />
+    <TextBlock Grid.Row="2"
+               Text="{Binding Note}"
+               TextWrapping="Wrap" />
+    <StackPanel Grid.Row="3"
+                Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="8">
+      <Button Content="使用证书签名…"
+              MinWidth="130"
+              IsEnabled="{Binding CanSign}"
+              Command="{Binding SignCommand}" />
+      <Button Content="关闭"
+              MinWidth="80"
+              Command="{Binding CloseCommand}" />
+    </StackPanel>
+  </Grid>
+</Window>

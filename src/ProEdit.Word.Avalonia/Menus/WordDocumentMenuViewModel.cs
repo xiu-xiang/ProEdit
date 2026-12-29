@@ -50,6 +50,8 @@ public sealed class WordDocumentMenuViewModel
         public const string Open = "file.open";
         public const string Save = "file.save";
         public const string SaveAs = "file.saveAs";
+        public const string DocumentPassword = "file.documentPassword";
+        public const string DigitalSignature = "file.digitalSignature";
         public const string ExportPdf = "file.exportPdf";
         public const string Print = "file.print";
         public const string Close = "file.close";
@@ -72,6 +74,8 @@ public sealed class WordDocumentMenuViewModel
                 HostItem("menu.file.open", "打开", HostCommands.Open, "Ctrl+O"),
                 HostItem("menu.file.save", "保存", HostCommands.Save, "Ctrl+S"),
                 HostItem("menu.file.saveAs", "另存为", HostCommands.SaveAs, "F12"),
+                HostItem("menu.file.password", "设置文档密码…", HostCommands.DocumentPassword),
+                HostItem("menu.file.signature", "数字签名…", HostCommands.DigitalSignature),
                 HostItem("menu.file.exportPdf", "导出 PDF", HostCommands.ExportPdf),
                 HostItem("menu.file.print", "打印", HostCommands.Print, "Ctrl+P"),
                 HostItem("menu.file.close", "关闭", HostCommands.Close)),

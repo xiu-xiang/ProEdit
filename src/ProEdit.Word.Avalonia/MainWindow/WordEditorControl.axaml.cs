@@ -4,6 +4,8 @@ using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using SkiaSharp;
 using Avalonia;
@@ -39,6 +41,8 @@ using ProEdit.Printing.Skia;
 using ProEdit.Printing.System;
 using ProEdit.Vba.Runtime;
 using ProEdit.OpenXml;
+using ProEdit.OpenXml.Encryption;
+using ProEdit.OpenXml.Signatures;
 using ProEdit.Primitives;
 using ProEdit.Rendering;
 using ProEdit.Ribbon;
@@ -124,6 +128,11 @@ public partial class WordEditorControl : UserControl
     private string? _storageVersionPath;
     private StorageVersion? _storageVersion;
     private string? _lossyDocxSourcePath;
+    // 仅在当前会话内存中持有加密密码；不写入日志、恢复副本或持久化配置。
+    private string? _documentPassword;
+    // 当前文档加载/签名时验证到的文件级签名信息，用于编辑失效与保存移除提示。
+    private PackageSignatureInfo? _loadedSignatureInfo;
+    private bool _signatureInvalidated;
     private bool _isSaving;
     private bool _lastDirtyState;
     private DocumentRecoveryCoordinator? _recoveryCoordinator;
@@ -187,6 +196,10 @@ public partial class WordEditorControl : UserControl
     private static readonly FilePickerFileType ObjectFileType = new("All Files")
     {
         Patterns = new[] { "*.*" }
+    };
+    private static readonly FilePickerFileType CertificateFileType = new("Certificate Files")
+    {
+        Patterns = new[] { "*.pfx", "*.p12" }
     };
     private const float PageThumbnailWidth = 120f;
     private const float PageThumbnailHeight = 160f;
@@ -513,6 +526,8 @@ public partial class WordEditorControl : UserControl
                 [WordDocumentMenuViewModel.HostCommands.Open] = OpenDocumentAsync,
                 [WordDocumentMenuViewModel.HostCommands.Save] = SaveDocumentAsync,
                 [WordDocumentMenuViewModel.HostCommands.SaveAs] = SaveDocumentAsAsync,
+                [WordDocumentMenuViewModel.HostCommands.DocumentPassword] = ConfigureDocumentPasswordAsync,
+                [WordDocumentMenuViewModel.HostCommands.DigitalSignature] = ShowDigitalSignatureDialogAsync,
                 [WordDocumentMenuViewModel.HostCommands.ExportPdf] = ExportPdfFromMenuAsync,
                 [WordDocumentMenuViewModel.HostCommands.Print] = ShowPrintDialogAsync,
                 [WordDocumentMenuViewModel.HostCommands.Close] = CloseDocumentWindowAsync
@@ -602,6 +617,11 @@ public partial class WordEditorControl : UserControl
                 RefreshNavigationPaneItems();
                 RefreshReviewPaneItems();
                 SyncDocumentDirtyTitle();
+                if (_loadedSignatureInfo is { HasSignature: true } && IsDocumentDirty())
+                {
+                    // 文件级签名覆盖保存时的内容；编辑后即失效，保存时会移除旧签名。
+                    _signatureInvalidated = true;
+                }
             };
             _editorView.ZoomChanged += (_, _) => UpdateZoomUi();
             _editorView.NoteReferenceInvoked += OnNoteReferenceInvoked;
@@ -651,6 +671,9 @@ public partial class WordEditorControl : UserControl
 
         _pendingOpenPath = null;
         _lossyDocxSourcePath = null;
+        _documentPassword = null;
+        _loadedSignatureInfo = null;
+        _signatureInvalidated = false;
         if (document is not null)
         {
             _editorView.LoadDocument(document);
@@ -863,6 +886,18 @@ public partial class WordEditorControl : UserControl
     {
         if (_editorView is null)
         {
+            return Array.Empty<byte>();
+        }
+
+        if (_documentPassword is not null)
+        {
+            // 加密文档默认禁用明文恢复快照，避免敏感内容以明文写入恢复目录。
+            ReportRecoveryDiagnostic(new EditorDiagnostic(
+                EditorDiagnosticCategory.UnsupportedFeature,
+                "加密文档已按宿主策略禁用明文恢复快照。",
+                _currentPath,
+                "请使用“保存”保留当前修改；加密文档不会写入恢复目录。",
+                _recoveryCoordinator?.DocumentId));
             return Array.Empty<byte>();
         }
 
@@ -1301,6 +1336,9 @@ public partial class WordEditorControl : UserControl
 
         _currentPath = null;
         _lossyDocxSourcePath = null;
+        _documentPassword = null;
+        _loadedSignatureInfo = null;
+        _signatureInvalidated = false;
         RememberStorageVersion(null);
         UpdateCollaborationDocumentPath();
         var document = DocumentTemplates.CreateDefaultDocument();
@@ -1395,6 +1433,7 @@ public partial class WordEditorControl : UserControl
         var state = ResolveDocumentState();
         var stateId = state?.ContentStateId;
         StorageVersion? savedVersion = null;
+        var removedSignature = false;
         if (IsMarkdownPath(path))
         {
             var markdown = MarkdownDocumentConverter.ToMarkdown(_editorView.Document, CreateMarkdownOptions());
@@ -1441,7 +1480,10 @@ public partial class WordEditorControl : UserControl
             {
                 return;
             }
+
+            removedSignature = _loadedSignatureInfo is { HasSignature: true };
         }
+
         _currentPath = path;
         _storageVersionPath = savedVersion is null ? null : Path.GetFullPath(path);
         _storageVersion = savedVersion;
@@ -1453,10 +1495,19 @@ public partial class WordEditorControl : UserControl
         }
         UpdateWindowTitle();
         _lastDirtyState = IsDocumentDirty();
+        _signatureInvalidated = false;
         if (!IsDocumentDirty())
         {
             // 保存期间有新编辑时保留恢复快照。
             await DiscardCurrentRecoveryAsync();
+        }
+
+        if (removedSignature)
+        {
+            _loadedSignatureInfo = null;
+            await ShowDialogAsync(new MessageDialog(
+                "数字签名已移除",
+                "文档已重新保存，原数字签名已随旧内容失效并被移除；保存流程不会自动使用用户证书重新签名。如需签名，请使用“文档 > 文件 > 数字签名…”。"));
         }
     }
 
@@ -1479,16 +1530,27 @@ public partial class WordEditorControl : UserControl
 
         try
         {
-            // 在编辑线程取得快照，编码和文件校验交给后台。
+            // 在编辑线程取得快照与加密策略，编码、加密和文件校验交给后台。
             var snapshot = DocumentClone.Clone(_editorView.Document);
+            var documentPassword = _documentPassword;
             return await Task.Run(async () =>
-                await _persistence.Docx.SaveAsync(path, snapshot, expectedVersion, CancellationToken.None));
+                await _persistence.Docx.SaveAsync(path, snapshot, expectedVersion, documentPassword, CancellationToken.None));
         }
         catch (DocumentStorageConflictException)
         {
             await ShowDialogAsync(new MessageDialog(
                 "保存冲突",
                 "文件已在编辑期间被其他程序修改。请使用“另存为”保存到新位置，避免覆盖外部修改。"));
+            return null;
+        }
+        catch (DocxEncryptionException ex)
+        {
+            await ShowDialogAsync(new MessageDialog("无法保存加密文档", ex.Message));
+            return null;
+        }
+        catch (ArgumentException ex)
+        {
+            await ShowDialogAsync(new MessageDialog("无法保存文档", ex.Message));
             return null;
         }
     }
@@ -9309,6 +9371,7 @@ public partial class WordEditorControl : UserControl
             Document document;
             string? lossyDocxSourcePath = null;
             StorageVersion? loadedVersion = null;
+            string? loadedPassword = null;
             if (IsMarkdownPath(path))
             {
                 var markdown = await File.ReadAllTextAsync(path);
@@ -9363,9 +9426,15 @@ public partial class WordEditorControl : UserControl
             }
             else
             {
-                var (result, version) = await Task.Run(async () =>
-                    await _persistence.Docx.ReadAsync(path, CancellationToken.None));
+                var docxResult = await ReadDocxWithPasswordAsync(path);
+                if (docxResult is null)
+                {
+                    return;
+                }
+
+                var (result, version, password) = docxResult.Value;
                 loadedVersion = version;
+                loadedPassword = password;
                 document = result.Document ?? throw new DocumentResourceLimitException(
                     result.Diagnostics.FirstOrDefault()?.Message ?? "无法导入 DOCX。");
                 // 当前导出器无法保证保留诊断所标记的部件或关系。
@@ -9379,9 +9448,17 @@ public partial class WordEditorControl : UserControl
             _lossyDocxSourcePath = lossyDocxSourcePath;
             _storageVersionPath = loadedVersion is null ? null : Path.GetFullPath(path);
             _storageVersion = loadedVersion;
+            _documentPassword = loadedPassword;
+            _loadedSignatureInfo = null;
+            _signatureInvalidated = false;
             UpdateCollaborationDocumentPath();
             MarkDocumentSaved();
             InitializeRecoverySession(path);
+            if (loadedPassword is null)
+            {
+                _loadedSignatureInfo = await TryVerifyLoadedSignatureAsync(path);
+            }
+
             loadedDocument = document;
             loaded = true;
         }
@@ -9402,11 +9479,329 @@ public partial class WordEditorControl : UserControl
             AttachStyleManagerEvents();
             _ribbon?.RefreshState();
             UpdateOpenAuxiliaryWindows();
+            if (_loadedSignatureInfo is { } signatureInfo
+                && signatureInfo.Status is PackageSignatureStatus.Invalid
+                    or PackageSignatureStatus.Malformed
+                    or PackageSignatureStatus.Unsupported)
+            {
+                await ShowDialogAsync(new MessageDialog(
+                    "数字签名警告",
+                    $"文档包含无效或不支持的数字签名：{signatureInfo.FailureReason ?? signatureInfo.Status.ToString()}"));
+            }
+
             if (loadedDocument is not null)
             {
                 await UpdatePdfImportIndicatorsAsync(loadedDocument);
             }
         }
+    }
+
+    /// <summary>
+    /// 读取 DOCX；遇到密码加密文档时循环提示输入密码，校验失败显示具体原因，
+    /// 仅当密码正确且完整性校验通过后才返回解密内容。
+    /// </summary>
+    private async ValueTask<(DocxImportResult Result, StorageVersion Version, string? Password)?> ReadDocxWithPasswordAsync(string path)
+    {
+        string? password = null;
+        string? initialError = null;
+        while (true)
+        {
+            try
+            {
+                var (result, version) = await Task.Run(async () =>
+                    await _persistence.Docx.ReadAsync(path, password, CancellationToken.None));
+                return (result, version, password);
+            }
+            catch (DocxEncryptionException ex) when (ex.Error == DocxEncryptionError.PasswordRequired)
+            {
+                var entered = await RequestPasswordForOpenAsync(path, initialError);
+                if (entered is null)
+                {
+                    return null;
+                }
+
+                password = entered;
+                initialError = null;
+            }
+            catch (DocxEncryptionException ex) when (ex.Error == DocxEncryptionError.InvalidPassword)
+            {
+                password = null;
+                var entered = await RequestPasswordForOpenAsync(path, "密码不正确，请重新输入。");
+                if (entered is null)
+                {
+                    return null;
+                }
+
+                password = entered;
+                initialError = null;
+            }
+        }
+    }
+
+    private async Task<string?> RequestPasswordForOpenAsync(string path, string? initialError)
+    {
+        var viewModel = new PasswordPromptDialogViewModel(
+            "输入文档密码",
+            $"文档“{Path.GetFileName(path)}”已使用密码加密，请输入密码后打开。",
+            requireConfirmation: false,
+            allowEmpty: false,
+            errorMessage: initialError);
+        var dialog = new PasswordPromptDialog { ViewModel = viewModel };
+        viewModel.CloseRequested.RegisterHandler(context =>
+        {
+            context.SetOutput(System.Reactive.Unit.Default);
+            dialog.Close(viewModel);
+        });
+        var result = await ShowDialogAsync<PasswordPromptDialogViewModel>(dialog);
+        return result is { Confirmed: true } ? result.Password : null;
+    }
+
+    private async Task<PackageSignatureInfo?> TryVerifyLoadedSignatureAsync(string path)
+    {
+        try
+        {
+            var info = await Task.Run(async () =>
+                await _persistence.Signatures.VerifyAsync(path, null, CancellationToken.None));
+            return info.HasSignature ? info : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine($"Signature verification failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>设置、更改或移除当前文档的保存密码；修改后需保存才会写入文件。</summary>
+    private async Task ConfigureDocumentPasswordAsync()
+    {
+        if (_editorView is null)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_currentPath) && !UsesDocxStorage(_currentPath))
+        {
+            await ShowDialogAsync(new MessageDialog("设置文档密码", "密码加密仅适用于 DOCX 文档，当前文档格式不支持。"));
+            return;
+        }
+
+        var viewModel = new DocumentPasswordDialogViewModel(_documentPassword is not null);
+        var dialog = new DocumentPasswordDialog { ViewModel = viewModel };
+        viewModel.CloseRequested.RegisterHandler(context =>
+        {
+            context.SetOutput(System.Reactive.Unit.Default);
+            dialog.Close(viewModel);
+        });
+        await ShowDialogAsync<DocumentPasswordDialogViewModel>(dialog);
+        var result = viewModel.Result;
+        if (result is null)
+        {
+            return;
+        }
+
+        if (result.RemovePassword)
+        {
+            _documentPassword = null;
+        }
+        else if (!string.IsNullOrEmpty(result.Password))
+        {
+            _documentPassword = result.Password;
+        }
+        else
+        {
+            return;
+        }
+
+        // 密码策略属于待保存状态；只有保存完成后才会写入新文件。
+        ResolveDocumentState()?.MarkDirty();
+        _lastDirtyState = IsDocumentDirty();
+        UpdateWindowTitle();
+        _documentMenuViewModel?.Refresh();
+        if (_documentPassword is not null)
+        {
+            // 加密文档禁止保留明文恢复快照：立即清除并阻止后续捕获。
+            await DiscardCurrentRecoveryAsync();
+        }
+
+        await ShowDialogAsync(new MessageDialog(
+            "文档密码",
+            result.RemovePassword
+                ? "已移除文档密码。保存文档后，新文件将以未加密形式写入。"
+                : "已设置文档密码。保存文档后，文件将使用该密码加密写入；密码仅保留在当前会话内存中，不会写入日志或恢复副本。"));
+    }
+
+    /// <summary>
+    /// “数字签名”菜单流程：验证当前保存文件并在对话框中展示结果；
+    /// 只有用户显式选择证书文件并输入证书密码后才写入签名。
+    /// </summary>
+    private async Task ShowDigitalSignatureDialogAsync()
+    {
+        if (_editorView is null)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_currentPath) || !UsesDocxStorage(_currentPath))
+        {
+            await ShowDialogAsync(new MessageDialog("数字签名", "请先将文档保存为 DOCX 文件后再进行数字签名。"));
+            return;
+        }
+
+        if (IsDocumentDirty())
+        {
+            await ShowDialogAsync(new MessageDialog("数字签名", "文档有未保存的修改。请先保存文档，再验证或添加数字签名。"));
+            return;
+        }
+
+        var path = _currentPath;
+        while (true)
+        {
+            PackageSignatureInfo info;
+            try
+            {
+                info = await Task.Run(async () =>
+                    await _persistence.Signatures.VerifyAsync(path, null, CancellationToken.None));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await ShowDialogAsync(new MessageDialog("无法验证数字签名", ex.Message));
+                return;
+            }
+
+            _loadedSignatureInfo = info.HasSignature ? info : null;
+            if (info.Status is PackageSignatureStatus.NotSigned
+                or PackageSignatureStatus.Valid
+                or PackageSignatureStatus.UntrustedCertificate)
+            {
+                _signatureInvalidated = false;
+            }
+
+            var viewModel = new DigitalSignatureDialogViewModel(
+                path,
+                info,
+                isDocumentEncrypted: _documentPassword is not null,
+                signatureInvalidated: _signatureInvalidated);
+            var dialog = new DigitalSignatureDialog { ViewModel = viewModel };
+            viewModel.CloseRequested.RegisterHandler(context =>
+            {
+                context.SetOutput(System.Reactive.Unit.Default);
+                dialog.Close(viewModel);
+            });
+            await ShowDialogAsync<DigitalSignatureDialogViewModel>(dialog);
+            if (!viewModel.SignRequested)
+            {
+                return;
+            }
+
+            var certificate = await PickSigningCertificateAsync();
+            if (certificate is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                using (certificate)
+                {
+                    var expectedVersion = _storageVersion is { } version
+                                          && _storageVersionPath is not null
+                                          && PathsEqual(_storageVersionPath, path)
+                        ? version
+                        : _persistence.Storage.TryGetVersion(path, out var currentVersion)
+                            ? currentVersion
+                            : (StorageVersion?)null;
+                    var newVersion = await Task.Run(async () =>
+                        await _persistence.Signatures.SignAsync(path, certificate, expectedVersion, CancellationToken.None));
+                    _storageVersionPath = Path.GetFullPath(path);
+                    _storageVersion = newVersion;
+                }
+            }
+            catch (DocxSignatureException ex)
+            {
+                await ShowDialogAsync(new MessageDialog("无法写入数字签名", ex.Message));
+            }
+            catch (DocumentStorageConflictException)
+            {
+                await ShowDialogAsync(new MessageDialog(
+                    "签名冲突",
+                    "文件已在验证后被其他程序修改，数字签名未写入。请重新打开文档后再试。"));
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                await ShowDialogAsync(new MessageDialog("无法写入数字签名", ex.Message));
+            }
+        }
+    }
+
+    private async Task<X509Certificate2?> PickSigningCertificateAsync()
+    {
+        var storageProvider = ResolveStorageProvider();
+        if (storageProvider is null)
+        {
+            await ShowDialogAsync(new MessageDialog("无法选择证书", "当前宿主未提供文件选择器，无法加载 PFX/P12 证书文件。"));
+            return null;
+        }
+
+        var files = await storageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            AllowMultiple = false,
+            Title = "选择签名证书（PFX/P12）",
+            FileTypeFilter = new[] { CertificateFileType }
+        });
+        if (files.Count == 0)
+        {
+            return null;
+        }
+
+        var certificatePath = files[0].TryGetLocalPath();
+        if (string.IsNullOrWhiteSpace(certificatePath))
+        {
+            await ShowDialogAsync(new MessageDialog("无法选择证书", "请选择本地 PFX/P12 证书文件；远程存储的文件无法直接加载私钥。"));
+            return null;
+        }
+
+        var password = await RequestCertificatePasswordAsync(certificatePath);
+        if (password is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            // EphemeralKeySet：私钥不写入宿主机密钥容器/磁盘，仅用于本次签名。
+            return X509CertificateLoader.LoadPkcs12FromFile(
+                certificatePath,
+                password,
+                X509KeyStorageFlags.EphemeralKeySet);
+        }
+        catch (CryptographicException ex)
+        {
+            await ShowDialogAsync(new MessageDialog("无法加载证书", "证书文件无法打开或密码不正确：" + ex.Message));
+            return null;
+        }
+        catch (PlatformNotSupportedException ex)
+        {
+            await ShowDialogAsync(new MessageDialog("无法加载证书", "当前平台不支持临时加载证书私钥：" + ex.Message));
+            return null;
+        }
+    }
+
+    private async Task<string?> RequestCertificatePasswordAsync(string certificatePath)
+    {
+        var viewModel = new PasswordPromptDialogViewModel(
+            "证书密码",
+            $"请输入证书文件“{Path.GetFileName(certificatePath)}”的密码（证书未设置密码可留空）。",
+            requireConfirmation: false,
+            allowEmpty: true);
+        var dialog = new PasswordPromptDialog { ViewModel = viewModel };
+        viewModel.CloseRequested.RegisterHandler(context =>
+        {
+            context.SetOutput(System.Reactive.Unit.Default);
+            dialog.Close(viewModel);
+        });
+        var result = await ShowDialogAsync<PasswordPromptDialogViewModel>(dialog);
+        return result is { Confirmed: true } ? result.Password : null;
     }
 
     private async Task ReimportPdfAsync()

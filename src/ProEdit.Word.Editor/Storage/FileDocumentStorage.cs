@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
+using ProEdit.OpenXml.Encryption;
 
 namespace ProEdit.Word.Editor.Storage;
 
@@ -221,6 +222,22 @@ public sealed class FileDocumentStorage : IDocumentStorage
             try
             {
                 using var file = File.OpenRead(tempPath);
+                // 加密 DOCX 是 OLE 复合容器而非 ZIP；提交前校验其 EncryptionInfo/EncryptedPackage 结构。
+                if (DocxEncryptedPackage.IsEncrypted(file))
+                {
+                    file.Position = 0;
+                    try
+                    {
+                        DocxEncryptedPackage.ValidateContainer(file);
+                        return;
+                    }
+                    catch (DocxEncryptionException ex)
+                    {
+                        throw new InvalidDataException("加密 DOCX 容器无效：" + ex.Message, ex);
+                    }
+                }
+
+                file.Position = 0;
                 using var archive = new ZipArchive(file, ZipArchiveMode.Read);
                 if (archive.GetEntry("word/document.xml") is null)
                 {

@@ -8,6 +8,7 @@ internal sealed class WordEditorPersistence(IDocumentStorage storage, IDocumentR
 {
     public IDocumentStorage Storage { get; } = storage;
     public DocxDocumentFileService Docx { get; } = new(storage);
+    public DocumentSignatureService Signatures { get; } = new(storage);
     public IDocumentRecoveryStore Recovery { get; } = recoveryStore;
 
     public static WordEditorPersistence CreateLocal()
