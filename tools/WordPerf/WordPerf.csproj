@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>ProEdit.Word.Perf</AssemblyName>
+    <RootNamespace>ProEdit.Word.Perf</RootNamespace>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ProEdit.Word.Editor\ProEdit.Word.Editor.csproj" />
+    <ProjectReference Include="..\..\src\ProEdit.Rendering.Skia\ProEdit.Rendering.Skia.csproj" />
+  </ItemGroup>
+</Project>
