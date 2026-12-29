@@ -1,0 +1,95 @@
+name: Word
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches:
+      - main
+      - release/*
+  push:
+    branches:
+      - main
+      - pro_dev
+      - release/*
+  workflow_dispatch:
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  word-tests:
+    name: Word tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build Word.App
+        shell: bash
+        run: dotnet build src/ProEdit.Word.App/ProEdit.Word.App.csproj -c Release -m:1
+      - name: Test Word modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/word-test-logs
+          for project in \
+            tests/ProEdit.Word.Editor.Tests/ProEdit.Word.Editor.Tests.csproj \
+            tests/ProEdit.OpenXml.Tests/ProEdit.OpenXml.Tests.csproj \
+            tests/ProEdit.Layout.Tests/ProEdit.Layout.Tests.csproj \
+            tests/ProEdit.Word.Avalonia.Headless.Tests/ProEdit.Word.Avalonia.Headless.Tests.csproj; do
+            name="$(basename "$project" .csproj)"
+            dotnet test "$project" -c Release \
+              --logger "trx;LogFileName=$name.trx" \
+              --results-directory artifacts/word-test-logs
+          done
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-test-logs-${{ matrix.os }}
+          path: artifacts/word-test-logs
+
+  word-publish:
+    needs: word-tests
+    name: Publish Word (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+          - os: macos-13
+            rid: osx-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Publish self-contained directory
+        shell: bash
+        run: bash build/publish-word.sh "${{ matrix.rid }}"
+      - name: Upload published directory
+        uses: actions/upload-artifact@v4
+        with:
+          name: proedit-word-${{ matrix.rid }}
+          path: artifacts/word/${{ matrix.rid }}
